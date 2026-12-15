@@ -1,138 +1,60 @@
-# OpenBean
+# heard-anker-app
 
-**Use your soundcore Work (D3200) recorder on your own Mac — locally, without the vendor app or any cloud.**
+基于 [`imraywang/openbean`](https://github.com/imraywang/openbean)（Apache-2.0）Fork 并精简改造的 **安克 AI 录音豆（D3200 / Soundcore Work）iOS 脱云采集上传端**，直接对接 [`heard`](../heard) 服务端的 HTTP 收件箱（`POST /api/v1/ingest/upload`）。
 
-OpenBean is an open-source macOS app and local driver for the soundcore Work clip-on recorder. It talks to the
-recorder over Bluetooth LE and Wi‑Fi, decrypts its recordings and transcribes everything on your Mac, offline.
+## 相比上游 `openbean` 的改动
 
-[中文说明](README.zh-CN.md) · [Download](https://github.com/imraywang/openbean/releases/latest) · [User guide](docs/GUIDE.md) · [Protocol](docs/PROTOCOL.md)
+- **精简定位**：移除了 macOS 桌面端、`sherpa-onnx` 离线转写模型、端侧大模型摘要、本地日记/Obsidian 与 MCP；iPhone 端只做**轻量采集 + 解密 + 校验 + 上传**，重算力转写、声纹与记忆库入库全部交给 `heard` 服务端。
+- **支持免费 Apple ID & iOS 17+**：移除 `HotspotConfiguration` / `wifi-info` 付费权限及 iOS 26 独占 API，零第三方二进制依赖，免费个人 Apple ID 即可在 Xcode 直接真机编译签名（7 天续签）。
+- **合并上游 PR #3（海外 `03.56+ / 03.68` 绑定认证）**：保留国行 `4.92.3.06` 免认证直连（`2E/01` ECDH），同时在 `OpenBeanKit` 与设置页中预留海外版 `0B/87 → 0B/88` 绑定、`0B/8B` 鉴权与 `1B/0E → 1A/0E` 列表回退。
+- **对接 `heard` HTTP Ingest**：严格遵循 `heard/contracts/ingest-meta.schema.json`（v1.0），流式分块构造 `multipart/form-data`（`meta` + `audio`），Bearer Token 存入 iOS Keychain；同时在本地保存硬件双击打点时间戳侧车文件（`*.marks.json`）。
+- **两段式防误删门禁**：必须同时满足 **① 本地 `.ogg` 全量解码时长核验通过** 且 **② 收到 `heard` 返回 HTTP `200/201` 确认（含 `asset_id`）** 才允许发 `1A/10` 删机指令；默认关闭自动删机（仅手动触发）。
+- **免费账号兼容的手动 Wi-Fi 快传**：日常默认走 **BLE 后台静默同步**（`bluetooth-central` 状态恢复）；大文件可在电量 `> 30%` 时触发手动 Wi-Fi SoftAP 快传（保留 `openbean` 四项 iOS 防线，通过提示热点名/密码由用户在系统设置手动接入，无需付费 `HotspotConfiguration` 权限）。
 
-> Tested on macOS 26/27, Apple silicon, recorder firmware 04.82. English and Simplified Chinese UI.
+## 目录结构
 
-## What it does
-
-| | |
-|---|---|
-| **Heart mode** | Wear the recorder all day. Put it back in its case and OpenBean syncs the day, transcribes it, splits it into conversations and writes that day's diary and to-dos |
-| **Voice typing** | Press the recorder's button (or a keyboard shortcut) and speak; the text is typed at your cursor in any app. Works while the recorder is recording, too |
-| **Recordings** | Automatic sync over Bluetooth (resumable) or Wi‑Fi, offline transcripts with click-to-seek, search, highlight marks, summaries, Markdown notes into a folder such as an Obsidian vault |
-| **For agents** | A read-only MCP server lets your own agent (Claude Code, Claude Desktop, Cursor…) list, read and search your recordings |
-| **Device layer** | A Swift library and a command-line tool: scan, device info, list, download, decrypt, live audio, button events |
-
-OpenBean never binds or unbinds the recorder, factory-resets it or updates its firmware. It deletes a recording from
-the recorder only when a complete, checked copy is on your Mac, and only when you ask, when Heart mode is set to clean
-up after syncing, or for the file a voice-typing session created itself.
-
-## Install
-
-Requirements: macOS 26 or later, Apple silicon. About 250 MB for the speech models.
-
-Download the signed and notarized `OpenBean-<version>.dmg` from
-[Releases](https://github.com/imraywang/openbean/releases/latest), open it and drag OpenBean to Applications. A setup
-assistant connects the recorder, downloads the speech models and asks for the permissions it needs: **Bluetooth**,
-and **Accessibility** to type into other apps. OpenBean updates itself and asks before installing.
-
-## Use
-
-OpenBean lives in the menu bar. Click the bean to open the main window; right-click it for the menu.
-
-- **Heart mode** — off until you finish a short introduction. When on, the page shows today: sync progress, the
-  diary, to-dos and the day's conversations. Synced recordings are removed from the recorder and local audio is kept
-  for 7 days by default; both are your choice, and transcripts are always kept.
-- **Recordings** — the list and the selected recording side by side: play, click a sentence to jump there, search,
-  summarise, export.
-- **Voice typing** — everything you dictated, plus its settings: shortcut (default ⌥ Space), pauses, clean-up and the
-  personal word list.
-- **Recorder** — battery, storage, firmware, sync options, and *Start recording* for meetings and notes.
-- **Settings** — library folder, notes, agents (MCP), speech models, updates.
-
-Speech recognition always runs on your Mac (Apple on-device dictation for the live preview, SenseVoice-Small for the
-final text). Summaries, the diary and voice-typing clean-up are optional and use an OpenAI-compatible LLM service you
-choose — a local one such as llama.cpp, Ollama or LM Studio, or a cloud service. **With a cloud service, transcript
-text is sent to it; audio never leaves your Mac.**
-
-Details — notes and templates, the word list, the diary, automation links, the MCP tools — are in the
-[user guide](docs/GUIDE.md).
-
-## On master, not in a release yet
-
-The download is 0.5.0. These are in the source and will be in the next release:
-
-- **The diary is about you.** Turn on *Recognise my voice* (Heart mode settings, off by default) and OpenBean
-  learns your voice from two days of recordings, marks the sentences you said, and writes the diary around them:
-  highlights say who said them, and to-dos are split into yours and other people's. The voiceprint is computed and
-  kept on your device and never leaves it.
-- **Highlights** in the diary: the facts, numbers and ideas worth keeping from a long day, each linked to its
-  conversation.
-- **Clean transcripts.** Filler sounds and stutters are removed for reading by fixed rules, on device; the original
-  text is kept and one click away.
-
-## iPhone (preview)
-
-The same recordings library and Heart mode run on an iPhone (iOS 26): Bluetooth sync that continues in the
-background, Wi‑Fi transfer for long recordings, on-device transcription, and summaries and the diary from Apple's
-on-device model or an LLM service you choose. Voice typing and the MCP server are Mac only, and the iPhone and Mac
-libraries are separate for now.
-
-There is no App Store or TestFlight build yet; build it from source (see below). It has been tested on one iPhone
-with firmware 04.82. The recorder accepts one connection at a time, so quit OpenBean on the Mac while the iPhone
-uses the recorder. To hand it back to the Mac, turn off Bluetooth on the iPhone: closing the app there may not
-release the connection.
-
-## For agents (MCP)
-
-`openbean-mcp` ships inside the app. *Settings → For agents (MCP)* shows its path and a ready-to-copy configuration:
-
-```bash
-claude mcp add --transport stdio --scope user openbean -- /Applications/OpenBean.app/Contents/Helpers/openbean-mcp
+```text
+.
+├── Package.swift                 # 纯 Swift 包：OpenBeanKit + HeardSyncKit + openbean CLI
+├── Sources/
+│   ├── OpenBeanKit/              # 源自 openbean（含 PR #3 海外 03.56+/03.68 认证），零外部依赖
+│   ├── HeardSyncKit/             # heard HTTP 流式上传、Keychain、本地索引与两段式删机门禁
+│   └── openbean/                 # 可选 macOS BLE 命令行工具（支持 list / pull / bind）
+├── Tests/
+│   ├── OpenBeanKitTests/         # 106 项硬件协议、解密、续传、Wi-Fi 与绑定认证单测
+│   └── HeardSyncKitTests/        # heard 契约、流式上传与两段式防误删单测
+├── App/
+│   ├── HeardAnker.xcodeproj/     # iOS 17+ 工程（无付费 entitlements，Automatic Signing）
+│   └── HeardAnker/               # 极简三标签 SwiftUI 壳（同步 / 设置 / 日志）
+└── docs/PROTOCOL.md              # D3200 BLE / Wi-Fi / 加密 / 03.56+ 认证协议文档
 ```
 
-It is read-only, never goes online and runs only while an agent has started it. What it reads goes to the agent you
-connect and the model behind it. Heart mode transcripts are hidden from agents unless you allow them.
+## 免费 Apple ID 真机编译安装
 
-## Build from source
+1. 用 Xcode 打开 `App/HeardAnker.xcodeproj`。
+2. 选中 `HeardAnker` Target → **Signing & Capabilities**：
+   - **Team** 选择你的免费个人 Apple ID；
+   - 如提示 Bundle Identifier 冲突，将 `local.heard.anker` 改为你自己的唯一后缀（例如 `com.yourname.heard.anker`）。
+3. 连接 iPhone 并点击 **Run**；首次安装后在 iPhone「设置 → 通用 → VPN 与设备管理」信任开发者证书。
+4. 在 App「设置」页填入你的 `heard` 服务地址（如 `http://192.168.x.x:8080`、Tailscale 地址或 HTTPS 域名）与 `HEARD_AUTH_TOKEN`，点击「测试连接」。
 
-Needs Xcode 26 or later and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+## 使用与联调注意
+
+- **国行 D3200（`4.92.3.06`）**：**切勿升级固件**；联调期间无需在飞书里解绑（避免销毁首绑赠品），只需在 iPhone 系统设置里暂时关闭飞书 App 的蓝牙权限，防止飞书后台抢连。
+- **后台静默拉取**：依赖 iOS `bluetooth-central` 状态恢复，请勿手动上滑强杀 App。
+- **海外 `03.56+ / 03.68`**：在「设置 → 海外固件 03.56+/03.68 绑定认证」导入 `accountId + bindingKeyHex`，或对未绑定设备发起 `0B/87` 绑定（需按一次充电盒按键确认）。国行 `4.92` 留空即可。
+
+## 运行测试
 
 ```bash
-Scripts/fetch-deps.sh          # sherpa-onnx + SenseVoice and VAD models (once)
-Scripts/make-signing-cert.sh   # recommended: permissions survive rebuilds
-bin/build-app && open ".build/OpenBean Dev.app"
+# 运行全部 Swift 单元测试（OpenBeanKit + HeardSyncKit）
+swift test
+
+# 验证 iOS App 模拟器编译
+xcodebuild -project App/HeardAnker.xcodeproj -scheme HeardAnker \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
-For the iPhone app: `bin/build-ios` builds for the simulator (no certificate needed; launch it with `-demo YES` for
-sample data), `bin/build-ios device` for a phone. For a phone, first put your own Apple developer team and a bundle
-identifier of yours in `App/project.yml` (target `OpenBeanMobile`).
+## 许可
 
-This builds **OpenBean Dev**, a separate app with its own data and permissions; don't run it next to the released
-app, both would connect to the recorder. The command-line tool, the Swift library, the demo build and the release
-process are described in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the wire protocol in
-[docs/PROTOCOL.md](docs/PROTOCOL.md).
-
-## Known limits
-
-- Voice typing misses about the first second after you press the button when the recorder has been idle.
-- After voice typing during a recording, OpenBean reconnects Bluetooth (about 5 s) to stop the live stream.
-- Bluetooth sync runs at roughly twice real time; for long recordings OpenBean offers Wi‑Fi, which takes your Mac
-  offline for about a minute.
-- Speakers: with *Recognise my voice* on, OpenBean marks which sentences you (the wearer) said; it does not
-  tell other people apart, and sentences under a second are often left unmarked.
-- iPhone: a recording made in the normal mode is treated like a Heart mode recording; Wi‑Fi transfer asks you to
-  join the recorder's network each time.
-
-## Third-party components
-
-Downloaded by `Scripts/fetch-deps.sh`, not included in this repository:
-[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0) and ONNX Runtime (MIT),
-[SenseVoice-Small](https://github.com/FunAudioLLM/SenseVoice) ([FunASR model license](https://github.com/modelscope/FunASR?tab=readme-ov-file#license)),
-[Silero VAD](https://github.com/snakers4/silero-vad) (MIT). Updates use [Sparkle](https://sparkle-project.org).
-
-## Disclaimer
-
-OpenBean is an independent project, not affiliated with, endorsed or sponsored by Anker Innovations. "soundcore" and
-"Anker" are trademarks of their owners and are used only to say which hardware this works with. The protocol was
-worked out for interoperability with hardware you own. A firmware update may break it at any time.
-
-## License
-
-[Apache-2.0](LICENSE)
+本项目沿用上游 `openbean` 的 **Apache License 2.0**（见 `LICENSE` 与 `NOTICE`）。

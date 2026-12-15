@@ -1,0 +1,279 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA0000010000000000000001 /* HeardAnkerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000001 /* HeardAnkerApp.swift */; };
+		AA0000020000000000000002 /* BeanSyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000002 /* BeanSyncEngine.swift */; };
+		AA0000030000000000000003 /* ManualHotspotJoiner.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000030000000000000003 /* ManualHotspotJoiner.swift */; };
+		AA0000040000000000000004 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000040000000000000004 /* Views.swift */; };
+		AA0000050000000000000005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000050000000000000005 /* Assets.xcassets */; };
+		AA0000060000000000000006 /* OpenBeanKit in Frameworks */ = {isa = PBXBuildFile; productRef = DD0000010000000000000001 /* OpenBeanKit */; };
+		AA0000070000000000000007 /* HeardSyncKit in Frameworks */ = {isa = PBXBuildFile; productRef = DD0000020000000000000002 /* HeardSyncKit */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		BB0000010000000000000001 /* HeardAnkerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeardAnkerApp.swift; sourceTree = "<group>"; };
+		BB0000020000000000000002 /* BeanSyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeanSyncEngine.swift; sourceTree = "<group>"; };
+		BB0000030000000000000003 /* ManualHotspotJoiner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualHotspotJoiner.swift; sourceTree = "<group>"; };
+		BB0000040000000000000004 /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
+		BB0000050000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BB0000060000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB0000070000000000000007 /* HeardAnker.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HeardAnker.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		CC0000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000060000000000000006 /* OpenBeanKit in Frameworks */,
+				AA0000070000000000000007 /* HeardSyncKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		CC0000020000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				CC0000030000000000000003 /* HeardAnker */,
+				CC0000040000000000000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		CC0000030000000000000003 /* HeardAnker */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000010000000000000001 /* HeardAnkerApp.swift */,
+				BB0000020000000000000002 /* BeanSyncEngine.swift */,
+				BB0000030000000000000003 /* ManualHotspotJoiner.swift */,
+				BB0000040000000000000004 /* Views.swift */,
+				BB0000050000000000000005 /* Assets.xcassets */,
+				BB0000060000000000000006 /* Info.plist */,
+			);
+			path = HeardAnker;
+			sourceTree = "<group>";
+		};
+		CC0000040000000000000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000070000000000000007 /* HeardAnker.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		EE0000010000000000000001 /* HeardAnker */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FF0000020000000000000002 /* Build configuration list for PBXNativeTarget "HeardAnker" */;
+			buildPhases = (
+				CC0000050000000000000005 /* Sources */,
+				CC0000010000000000000001 /* Frameworks */,
+				CC0000060000000000000006 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HeardAnker;
+			packageProductDependencies = (
+				DD0000010000000000000001 /* OpenBeanKit */,
+				DD0000020000000000000002 /* HeardSyncKit */,
+			);
+			productName = HeardAnker;
+			productReference = BB0000070000000000000007 /* HeardAnker.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		EE0000020000000000000002 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = FF0000010000000000000001 /* Build configuration list for PBXProject "HeardAnker" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				en,
+				Base,
+			);
+			mainGroup = CC0000020000000000000002;
+			packageReferences = (
+				DD0000030000000000000003 /* XCLocalSwiftPackageReference ".." */,
+			);
+			productRefGroup = CC0000040000000000000004 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				EE0000010000000000000001 /* HeardAnker */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		CC0000060000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000050000000000000005 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		CC0000050000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000010000000000000001 /* HeardAnkerApp.swift in Sources */,
+				AA0000020000000000000002 /* BeanSyncEngine.swift in Sources */,
+				AA0000030000000000000003 /* ManualHotspotJoiner.swift in Sources */,
+				AA0000040000000000000004 /* Views.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		FF0000030000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		FF0000040000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		FF0000050000000000000005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = HeardAnker/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = local.heard.anker;
+				PRODUCT_NAME = HeardAnker;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		FF0000060000000000000006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = HeardAnker/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = local.heard.anker;
+				PRODUCT_NAME = HeardAnker;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		FF0000010000000000000001 /* Build configuration list for PBXProject "HeardAnker" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FF0000030000000000000003 /* Debug */,
+				FF0000040000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		FF0000020000000000000002 /* Build configuration list for PBXNativeTarget "HeardAnker" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FF0000050000000000000005 /* Debug */,
+				FF0000060000000000000006 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		DD0000030000000000000003 /* XCLocalSwiftPackageReference ".." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		DD0000010000000000000001 /* OpenBeanKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = DD0000030000000000000003 /* XCLocalSwiftPackageReference ".." */;
+			productName = OpenBeanKit;
+		};
+		DD0000020000000000000002 /* HeardSyncKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = DD0000030000000000000003 /* XCLocalSwiftPackageReference ".." */;
+			productName = HeardSyncKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = EE0000020000000000000002 /* Project object */;
+}

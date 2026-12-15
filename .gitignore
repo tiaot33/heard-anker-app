@@ -1,13 +1,10 @@
 .build/
 .swiftpm/
+.DS_Store
+xcuserdata/
 *.ogg
 *.opus.raw
 *.wav
-Vendor/
-App/OpenBean.xcodeproj/
 App/build/
-App/build-demo/
-App/build-release/
-__pycache__/
 App/build-ios/
 App/build-ios-device/
