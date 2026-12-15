@@ -143,7 +143,7 @@ final class DownloadTests: XCTestCase {
                                                  doneGrace: 0.1,
                                                  request: resumingDevice(dev, ch: ch, f: f, total: 300, offsets: offsets),
                                                  log: { logs.append($0) }, progress: { _ in })
-        XCTAssertEqual(offsets.value, [120 * 166])
+        XCTAssertEqual(offsets.value, [UInt32(120 * 166)])
         XCTAssertEqual(r.fromSeq, 120)
         XCTAssertEqual(r.firstSliceSeq, 120)
         XCTAssertEqual(r.stop, .done)
@@ -189,7 +189,7 @@ final class DownloadTests: XCTestCase {
                                                  doneGrace: 0.1,
                                                  request: resumingDevice(dev, ch: ch, f: f, total: 100, offsets: offsets),
                                                  progress: { _ in })
-        XCTAssertEqual(offsets.value, [99 * 166])
+        XCTAssertEqual(offsets.value, [UInt32(99 * 166)])
         XCTAssertEqual(r.stop, .done)
         XCTAssertEqual(r.check.verdict, .complete)
         XCTAssertEqual(r.newFrames, 0)
@@ -212,7 +212,7 @@ final class DownloadTests: XCTestCase {
                                                  request: resumingDevice(dev, ch: ch, f: f, total: 300,
                                                                          firstSeqFor: { $0 == 0 ? 0 : 150 }, offsets: offsets),
                                                  log: { logs.append($0) }, progress: { _ in })
-        XCTAssertEqual(offsets.value, [120 * 166, 0])
+        XCTAssertEqual(offsets.value, [UInt32(120 * 166), 0])
         XCTAssertEqual(r.fromSeq, 0)
         XCTAssertEqual(r.check.verdict, .complete)
         XCTAssertEqual(r.received.ranges, [0...299])
@@ -249,7 +249,7 @@ final class DownloadTests: XCTestCase {
                                                  request: resumingDevice(dev, ch: ch, f: f, total: 200,
                                                                          firstSeqFor: { _ in 0 }, offsets: offsets),
                                                  log: { logs.append($0) }, progress: { _ in })
-        XCTAssertEqual(offsets.value, [50 * 166])
+        XCTAssertEqual(offsets.value, [UInt32(50 * 166)])
         XCTAssertEqual(r.check.verdict, .complete)
         XCTAssertEqual(r.newFrames, 150)
         XCTAssertTrue(logs.contains { $0.contains("当作从头收") }, "\(logs)")

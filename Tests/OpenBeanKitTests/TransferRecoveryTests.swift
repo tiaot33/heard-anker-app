@@ -48,7 +48,7 @@ final class TransferRecoveryTests: XCTestCase {
                                                  doneGrace: 0.1, behavior: .backgroundSafe,
                                                  request: staleStream(dev, ch, from: 180, requests: reqs),
                                                  log: { logs.append($0) }, progress: { _ in })
-        XCTAssertEqual(reqs.value, [120 * 166], "不马上从 0 再要（录音豆还在发，只会得到 err=4）")
+        XCTAssertEqual(reqs.value, [UInt32(120 * 166)], "不马上从 0 再要（录音豆还在发，只会得到 err=4）")
         XCTAssertEqual(r.stop, .resumeMismatch)
         XCTAssertEqual(r.newFrames, 0)
         XCTAssertEqual(sp.received.ranges, [0...119], "已经连续收好的前缀不丢")
@@ -65,7 +65,7 @@ final class TransferRecoveryTests: XCTestCase {
         _ = try await Downloader.runResuming(channel: ch, crypto: dev.crypto, file: f, spool: sp, idle: 0.3, tick: 0.02,
                                              doneGrace: 0.1, request: staleStream(dev, ch, from: 180, requests: reqs),
                                              progress: { _ in })
-        XCTAssertEqual(reqs.value, [120 * 166, 0])
+        XCTAssertEqual(reqs.value, [UInt32(120 * 166), 0])
     }
 
     func testStrictStartIgnoresTheOldStreamOnAFromStartRequest() async throws {

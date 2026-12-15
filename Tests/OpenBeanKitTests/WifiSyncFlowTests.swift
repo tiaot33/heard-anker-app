@@ -234,7 +234,7 @@ final class WifiSyncFlowTests: XCTestCase {
                                                       p.append(FakeDevice.done(fileId: f.id))
                                                       bt.play(count: p.count) { p[$0] }
                                                   }, progress: { _ in })
-        XCTAssertEqual(offsets, [120 * 166])
+        XCTAssertEqual(offsets, [UInt32(120 * 166)])
         XCTAssertEqual(r2.check.verdict, DownloadCheck.Verdict.complete)
         XCTAssertEqual(r2.newFrames, 180)
     }
