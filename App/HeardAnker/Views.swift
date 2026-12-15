@@ -438,6 +438,10 @@ struct SettingsTabView: View {
                     Toggle("放回充电盒时自动蓝牙拉取", isOn: $engine.settings.autoSyncOnCharge)
                     Toggle("本地全解码校验后自动上传 heard", isOn: $engine.settings.autoUploadAfterPull)
                     Toggle("收到 heard ACK 后自动删机（慎开）", isOn: $engine.settings.autoDeleteAfterUpload)
+                    LabeledContent("Wi-Fi 快传模式") {
+                        Text(engine.hotspotMode == .automaticJoin ? "自动切热点" : "手动切热点")
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section {

@@ -48,6 +48,7 @@ final class BeanSyncEngine {
     private(set) var logLines: [String] = []
     private(set) var hasBindingCredentials: Bool = false
     private(set) var bindingAccountPreview: String?
+    let hotspotMode: HotspotCapability.Mode = HotspotCapability.detectMode()
 
     var settings: HeardSettings {
         didSet { settings.save() }
@@ -107,7 +108,8 @@ final class BeanSyncEngine {
     func start() {
         guard !started else { return }
         started = true
-        log("App 启动（iOS 后台 BLE 恢复已就绪）")
+        AdaptiveHotspotJoiner.cleanUpLeftoversIfEntitled()
+        log("App 启动（iOS 后台 BLE 恢复已就绪；Wi-Fi 模式：\(hotspotMode.label)）")
         if UserDefaults.standard.bool(forKey: Self.connectAtLaunchKey) {
             beginConnecting()
         }
@@ -497,7 +499,8 @@ final class BeanSyncEngine {
         let ssid = "WiFi-heard-\(suffix)"
         let password = WifiSyncFlow.defaultPassword
 
-        let joiner = ManualHotspotJoiner(
+        let joiner = AdaptiveHotspotJoiner(
+            mode: hotspotMode,
             onPrompt: { [weak self] prompt in
                 self?.manualWifiPrompt = prompt
             },
@@ -540,7 +543,11 @@ final class BeanSyncEngine {
                 await MainActor.run {
                     switch step {
                     case .openingHotspot: self?.syncBanner = .syncingWifi("正在开启录音豆 Wi-Fi 热点…")
-                    case .joining: self?.syncBanner = .syncingWifi("请在系统设置中连接热点 \(ssid)…")
+                    case .joining:
+                        let msg = self?.hotspotMode == .automaticJoin
+                            ? "正在自动加入热点 \(ssid)…"
+                            : "请在系统设置中连接热点 \(ssid)…"
+                        self?.syncBanner = .syncingWifi(msg)
                     case .connecting: self?.syncBanner = .syncingWifi("正在连接录音豆 WSS…")
                     case let .downloading(idx, count, pct):
                         self?.syncBanner = .syncingWifi("Wi-Fi 拉取 \(idx + 1)/\(count)… \(pct)%")

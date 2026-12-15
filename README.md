@@ -5,11 +5,11 @@
 ## 相比上游 `openbean` 的改动
 
 - **精简定位**：移除了 macOS 桌面端、`sherpa-onnx` 离线转写模型、端侧大模型摘要、本地日记/Obsidian 与 MCP；iPhone 端只做**轻量采集 + 解密 + 校验 + 上传**，重算力转写、声纹与记忆库入库全部交给 `heard` 服务端。
-- **支持免费 Apple ID & iOS 17+**：移除 `HotspotConfiguration` / `wifi-info` 付费权限及 iOS 26 独占 API，零第三方二进制依赖，免费个人 Apple ID 即可在 Xcode 直接真机编译签名（7 天续签）。
+- **账号权限自适应 & iOS 17+**：移除 iOS 26 独占 API 与第三方二进制依赖，**运行时自动读取签名描述文件（`embedded.mobileprovision`）判断是否具备 `HotspotConfiguration` 权限**——付费 Apple Developer 签名自动启用 `NEHotspotConfigurationManager` 一键自动切热点，免费 Apple ID（无该权限）或切换失败时自动降级为手动切热点引导，同一份代码通吃两类账号。
 - **合并上游 PR #3（海外 `03.56+ / 03.68` 绑定认证）**：保留国行 `4.92.3.06` 免认证直连（`2E/01` ECDH），同时在 `OpenBeanKit` 与设置页中预留海外版 `0B/87 → 0B/88` 绑定、`0B/8B` 鉴权与 `1B/0E → 1A/0E` 列表回退。
 - **对接 `heard` HTTP Ingest**：严格遵循 `heard/contracts/ingest-meta.schema.json`（v1.0），流式分块构造 `multipart/form-data`（`meta` + `audio`），Bearer Token 存入 iOS Keychain；同时在本地保存硬件双击打点时间戳侧车文件（`*.marks.json`）。
 - **两段式防误删门禁**：必须同时满足 **① 本地 `.ogg` 全量解码时长核验通过** 且 **② 收到 `heard` 返回 HTTP `200/201` 确认（含 `asset_id`）** 才允许发 `1A/10` 删机指令；默认关闭自动删机（仅手动触发）。
-- **免费账号兼容的手动 Wi-Fi 快传**：日常默认走 **BLE 后台静默同步**（`bluetooth-central` 状态恢复）；大文件可在电量 `> 30%` 时触发手动 Wi-Fi SoftAP 快传（保留 `openbean` 四项 iOS 防线，通过提示热点名/密码由用户在系统设置手动接入，无需付费 `HotspotConfiguration` 权限）。
+- **自适应 Wi-Fi 快传**：日常默认走 **BLE 后台静默同步**（`bluetooth-central` 状态恢复）；大文件可在电量 `> 30%` 时触发 Wi-Fi SoftAP 快传（保留 `openbean` 四项 iOS 防线），运行时按签名权限自动选择一键切热点或手动切热点。
 
 ## 目录结构
 
@@ -29,14 +29,17 @@
 └── docs/PROTOCOL.md              # D3200 BLE / Wi-Fi / 加密 / 03.56+ 认证协议文档
 ```
 
-## 免费 Apple ID 真机编译安装
+## 真机编译安装（免费 Apple ID / 付费开发者账号通用）
 
 1. 用 Xcode 打开 `App/HeardAnker.xcodeproj`。
-2. 选中 `HeardAnker` Target → **Signing & Capabilities**：
-   - **Team** 选择你的免费个人 Apple ID；
+2. 按你的签名账号选择顶部 **Scheme**（Xcode 会在签名前校验 `.entitlements`，无法在单次构建里对免费账号静默忽略付费 capability，因此用两个 Scheme 区分构建期权限，运行时代码完全一致）：
+   - **免费 Apple ID（7 天续签）或通用默认**：使用 **`HeardAnker`** Scheme（不声明付费 entitlement，运行时自动走手动切热点）。
+   - **付费 Apple Developer 账号（$99/年）**：切换到 **`HeardAnker-AutoWiFi`** Scheme（启用 `HeardAnkerAutoWiFi.entitlements`，运行时自动检测并开启一键自动切热点）。
+3. 选中 `HeardAnker` Target → **Signing & Capabilities**：
+   - **Team** 选择你的 Apple ID；
    - 如提示 Bundle Identifier 冲突，将 `local.heard.anker` 改为你自己的唯一后缀（例如 `com.yourname.heard.anker`）。
-3. 连接 iPhone 并点击 **Run**；首次安装后在 iPhone「设置 → 通用 → VPN 与设备管理」信任开发者证书。
-4. 在 App「设置」页填入你的 `heard` 服务地址（如 `http://192.168.x.x:8080`、Tailscale 地址或 HTTPS 域名）与 `HEARD_AUTH_TOKEN`，点击「测试连接」。
+4. 连接 iPhone 并点击 **Run**；首次安装后在 iPhone「设置 → 通用 → VPN 与设备管理」信任开发者证书。
+5. 在 App「设置」页填入你的 `heard` 服务地址（如 `http://192.168.x.x:8080`、Tailscale 地址或 HTTPS 域名）与 `HEARD_AUTH_TOKEN`，点击「测试连接」。
 
 ## 使用与联调注意
 

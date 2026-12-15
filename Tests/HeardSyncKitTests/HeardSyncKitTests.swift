@@ -216,6 +216,39 @@ final class HeardSyncKitTests: XCTestCase {
             XCTAssertEqual(err, .unauthorized)
         }
     }
+
+    // MARK: - Runtime Hotspot Entitlement Auto-Detection
+
+    func testHotspotCapabilityDetectsPaidVsFreeProvisioningProfiles() {
+        let binaryPrefix = Data([0x30, 0x82, 0x10, 0x00, 0x06, 0x09])
+        let binarySuffix = Data([0x31, 0x82, 0x01, 0xFF])
+
+        let paidPlist = """
+        <plist version="1.0"><dict>
+          <key>Entitlements</key>
+          <dict>
+            <key>application-identifier</key><string>TEAMID.local.heard.anker</string>
+            <key>com.apple.developer.networking.HotspotConfiguration</key><true/>
+          </dict>
+        </dict></plist>
+        """
+        let paidBlob = binaryPrefix + Data(paidPlist.utf8) + binarySuffix
+        XCTAssertTrue(HotspotCapability.hasAutoJoinEntitlement(provisioningData: paidBlob))
+
+        let freePlist = """
+        <plist version="1.0"><dict>
+          <key>Entitlements</key>
+          <dict>
+            <key>application-identifier</key><string>FREEID.local.heard.anker</string>
+            <key>get-task-allow</key><true/>
+          </dict>
+        </dict></plist>
+        """
+        let freeBlob = binaryPrefix + Data(freePlist.utf8) + binarySuffix
+        XCTAssertFalse(HotspotCapability.hasAutoJoinEntitlement(provisioningData: freeBlob))
+
+        XCTAssertFalse(HotspotCapability.hasAutoJoinEntitlement(provisioningData: Data("corrupt".utf8)))
+    }
 }
 
 private final class MockURLProtocol: URLProtocol {
