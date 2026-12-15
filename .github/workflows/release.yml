@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15
+    # Use macos-15-intel to avoid GitHub's macOS arm64 runner queue crunch (still compiles arm64 iOS binaries)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
