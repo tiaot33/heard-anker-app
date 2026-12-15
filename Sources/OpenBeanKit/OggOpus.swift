@@ -41,12 +41,22 @@ public enum OggOpus {
     }
 
     static func opusHead() -> [UInt8] {
-        Array("OpusHead".utf8) + [1, 1] + u16le(312) + u32le(48000) + u16le(0) + [0]
+        var b: [UInt8] = Array("OpusHead".utf8)
+        b.append(contentsOf: [1, 1])
+        b.append(contentsOf: u16le(312))
+        b.append(contentsOf: u32le(48000))
+        b.append(contentsOf: u16le(0))
+        b.append(0)
+        return b
     }
 
     static func opusTags() -> [UInt8] {
         let vendor = Array("d3200-spike".utf8)
-        return Array("OpusTags".utf8) + u32le(UInt32(vendor.count)) + vendor + u32le(0)
+        var b: [UInt8] = Array("OpusTags".utf8)
+        b.append(contentsOf: u32le(UInt32(vendor.count)))
+        b.append(contentsOf: vendor)
+        b.append(contentsOf: u32le(0))
+        return b
     }
 
     static func page(packets: [[UInt8]], serial: UInt32, sequence: UInt32, granule: UInt64, flags: UInt8) -> [UInt8] {
@@ -56,10 +66,14 @@ public enum OggOpus {
             while n >= 255 { lacing.append(255); n -= 255 }
             lacing.append(UInt8(n))
         }
-        var b = Array("OggS".utf8) + [0, flags]
-        b += (0..<8).map { UInt8((granule >> (8 * UInt64($0))) & 0xFF) }
-        b += u32le(serial) + u32le(sequence) + [0, 0, 0, 0] + [UInt8(lacing.count)] + lacing
-        for p in packets { b += p }
+        var b: [UInt8] = Array("OggS".utf8)
+        b.append(contentsOf: [0, flags])
+        b.append(contentsOf: (0..<8).map { UInt8((granule >> (8 * UInt64($0))) & 0xFF) })
+        b.append(contentsOf: u32le(serial))
+        b.append(contentsOf: u32le(sequence))
+        b.append(contentsOf: [0, 0, 0, 0, UInt8(lacing.count)])
+        b.append(contentsOf: lacing)
+        for p in packets { b.append(contentsOf: p) }
         let crc = crc32(b)
         b.replaceSubrange(22..<26, with: u32le(crc))
         return b
