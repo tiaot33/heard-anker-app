@@ -58,6 +58,10 @@ xcodebuild -project App/HeardAnker.xcodeproj -scheme HeardAnker \
   -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
+## 发布版本（GitHub Actions）
+
+推送 `v*` 标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）或在 GitHub Actions 手动触发 `Release` workflow 后，将自动运行全部 Swift 单元测试、校验双 Scheme 编译，并打包发布未签名 `.ipa`（`HeardAnker-<tag>-unsigned.ipa`）与 `SHA256SUMS.txt` 到 GitHub Releases，可直接通过 AltStore / SideStore / Sideloadly 侧载签名安装。
+
 ## 许可
 
 本项目沿用上游 `openbean` 的 **Apache License 2.0**（见 `LICENSE` 与 `NOTICE`）。

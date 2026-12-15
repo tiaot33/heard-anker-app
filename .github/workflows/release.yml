@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build & publish (e.g. v0.1.0; defaults to git ref)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+(\.[0-9]+){1,2}(-.+)?$ ]]; then
+            echo "Invalid version tag: ${TAG} (push a vX.Y.Z tag or pass tag input in workflow_dispatch)" >&2
+            exit 1
+          fi
+          MARKETING_VERSION="${VERSION%%-*}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "marketing_version=${MARKETING_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG}, version=${VERSION}, marketing_version=${MARKETING_VERSION}"
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run Swift unit tests (OpenBeanKit + HeardSyncKit)
+        run: swift test
+
+      - name: Verify AutoWiFi scheme compiles
+        run: |
+          xcodebuild \
+            -project App/HeardAnker.xcodeproj \
+            -scheme HeardAnker-AutoWiFi \
+            -configuration ReleaseAutoWiFi \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Build unsigned iOS IPA
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
+        run: |
+          set -euo pipefail
+          BUILD_DIR="${RUNNER_TEMP}/heard-anker-build"
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          rm -rf "${BUILD_DIR}" "${DIST_DIR}"
+          mkdir -p "${DIST_DIR}"
+
+          xcodebuild \
+            -project App/HeardAnker.xcodeproj \
+            -scheme HeardAnker \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "${BUILD_DIR}/DerivedData" \
+            MARKETING_VERSION="${MARKETING_VERSION}" \
+            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          APP_PATH="${BUILD_DIR}/DerivedData/Build/Products/Release-iphoneos/HeardAnker.app"
+          if [ ! -d "${APP_PATH}" ]; then
+            echo "Expected app bundle not found at ${APP_PATH}" >&2
+            exit 1
+          fi
+
+          PAYLOAD_DIR="${BUILD_DIR}/Payload"
+          mkdir -p "${PAYLOAD_DIR}"
+          cp -R "${APP_PATH}" "${PAYLOAD_DIR}/"
+          rm -rf "${PAYLOAD_DIR}/HeardAnker.app/_CodeSignature"
+
+          IPA_NAME="HeardAnker-${TAG}-unsigned.ipa"
+          (cd "${BUILD_DIR}" && zip -qr "${DIST_DIR}/${IPA_NAME}" Payload)
+          (cd "${DIST_DIR}" && shasum -a 256 "${IPA_NAME}" > SHA256SUMS.txt)
+          ls -lh "${DIST_DIR}"
+          cat "${DIST_DIR}/SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          IPA_PATH="${DIST_DIR}/HeardAnker-${TAG}-unsigned.ipa"
+          SUMS_PATH="${DIST_DIR}/SHA256SUMS.txt"
+
+          NOTES=$(cat <<EOF
+          ## 安装说明
+
+          - **免 Xcode 侧载（免费 Apple ID / 付费账号通用）**：下载 \`HeardAnker-${TAG}-unsigned.ipa\`，使用 AltStore、SideStore 或 Sideloadly 自行签名安装。
+          - **Xcode 源码编译**：克隆仓库打开 \`App/HeardAnker.xcodeproj\`，免费 Apple ID 选 \`HeardAnker\` Scheme，付费开发者账号选 \`HeardAnker-AutoWiFi\` Scheme（App 运行时自动检测 \`HotspotConfiguration\` 权限切换自动/手动 Wi-Fi 快传）。
+
+          > 上游协议底座 Fork 自 [\`imraywang/openbean\`](https://github.com/imraywang/openbean)（Apache-2.0），已合并海外 \`03.56+/03.68\` 绑定认证（PR #3）。
+          EOF
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${IPA_PATH}" "${SUMS_PATH}" --clobber
+          else
+            gh release create "${TAG}" "${IPA_PATH}" "${SUMS_PATH}" \
+              --target "${GITHUB_SHA}" \
+              --title "HeardAnker ${TAG}" \
+              --notes "${NOTES}" \
+              --generate-notes
+          fi
