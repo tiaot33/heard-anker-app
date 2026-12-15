@@ -38,7 +38,12 @@ final class FakeDevice {
     func head(fileId: UInt32, slices: Int, error: UInt8 = 0) throws -> Packet {
         let sessionNonce = (0..<16).map { UInt8(0x10 + $0) }
         let wrapped = try AESCTR.apply(key: sessionKey, iv: sessionNonce, data: Array("soundcored3200".utf8) + fileKey)
-        let payload = u32le(fileId) + u32le(UInt32(slices * 166)) + nonce + wrapped + sessionNonce + [error, 0]
+        var payload = u32le(fileId)
+        payload.append(contentsOf: u32le(UInt32(slices * 166)))
+        payload.append(contentsOf: nonce)
+        payload.append(contentsOf: wrapped)
+        payload.append(contentsOf: sessionNonce)
+        payload.append(contentsOf: [error, 0])
         return Self.frame(id: 0x07, payload: payload)
     }
 

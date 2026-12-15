@@ -16,8 +16,9 @@ final class MarkTests: XCTestCase {
 
     func testFlagsAreParsed() throws {
         let dev = try FakeDevice()
-        let p = try dev.slices([0, 1661, 1662, 5143], flags: [0: 0x02, 1661: 0x01, 5143: 0x04 | 0x01])
-        let s = parseSlices(frame: p.raw)
+        let flags: [UInt32: UInt8] = [0: 0x02, 1661: 0x01, 5143: 0x04 | 0x01]
+        let p = try dev.slices([0, 1661, 1662, 5143], flags: flags)
+        let s: [Slice] = parseSlices(frame: p.raw)
         XCTAssertEqual(s.map(\.seq), [0, 1661, 1662, 5143])
         XCTAssertEqual(s.map(\.flags), [0x02, 0x01, 0x00, 0x05])
         XCTAssertEqual(s.map(\.isMark), [false, true, false, true])
@@ -91,7 +92,7 @@ final class MarkTests: XCTestCase {
                                                       let p = try packets(from: Int(off / 166))
                                                       ch2.play(count: p.count) { p[$0] }
                                                   }, progress: { _ in })
-        XCTAssertEqual(offsets, [120 * 166])
+        XCTAssertEqual(offsets, [UInt32(120 * 166)])
         XCTAssertEqual(r2.check.verdict, .complete)
         XCTAssertEqual(sp2.marks, [50, 200])
         // 再从头收一遍：标记不重复

@@ -91,7 +91,12 @@ final class ProtocolTests: XCTestCase {
         let nonce = (0..<16).map { UInt8(0xA0 + $0) }
         let sessionNonce = (0..<16).map { UInt8(0x10 + $0) }
         let wrapped = try AESCTR.apply(key: session, iv: sessionNonce, data: Array("soundcored3200".utf8) + fileKey)
-        let head = u32le(42) + u32le(320) + nonce + wrapped + sessionNonce + [0, 0]
+        var head = u32le(42)
+        head.append(contentsOf: u32le(320))
+        head.append(contentsOf: nonce)
+        head.append(contentsOf: wrapped)
+        head.append(contentsOf: sessionNonce)
+        head.append(contentsOf: [0, 0])
         let frame = rx(type: 0x1A, id: 0x07, payload: head)
         let parsed = try XCTUnwrap(FileHead(frame: frame))
         XCTAssertEqual(parsed.fileId, 42)
