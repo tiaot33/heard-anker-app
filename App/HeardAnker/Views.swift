@@ -658,7 +658,7 @@ struct SettingsTabView: View {
         NavigationStack {
             Form {
                 Section("heard 服务端（HTTP Ingest）") {
-                    TextField("http://192.168.1.x:8080 或 https://...", text: $engine.settings.serverBaseURL)
+                    TextField("http://192.168.1.x:\(HeardEndpoint.defaultPort) 或 https://...", text: $engine.settings.serverBaseURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()

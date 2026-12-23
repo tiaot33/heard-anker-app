@@ -39,7 +39,7 @@
    - **Team** 选择你的 Apple ID；
    - 如提示 Bundle Identifier 冲突，将 `local.heard.anker` 改为你自己的唯一后缀（例如 `com.yourname.heard.anker`）。
 4. 连接 iPhone 并点击 **Run**；首次安装后在 iPhone「设置 → 通用 → VPN 与设备管理」信任开发者证书。
-5. 在 App「设置」页填入你的 `heard` 服务地址（如 `http://192.168.x.x:8080`、Tailscale 地址或 HTTPS 域名）与 `HEARD_AUTH_TOKEN`，点击「测试连接」。
+5. 在 App「设置」页填入你的 `heard` 服务地址（如 `http://192.168.x.x:4327`、Tailscale 地址或 HTTPS 域名）与 `HEARD_AUTH_TOKEN`，点击「测试连接」。
 
 ## 使用与联调注意
 

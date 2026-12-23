@@ -21,9 +21,10 @@ final class HeardSyncKitTests: XCTestCase {
     // MARK: - Endpoint & Meta Schema
 
     func testEndpointNormalization() {
+        XCTAssertEqual(HeardEndpoint.defaultPort, 4327)
         XCTAssertEqual(
-            HeardEndpoint.uploadURL(base: "http://192.168.1.50:8080/")?.absoluteString,
-            "http://192.168.1.50:8080/api/v1/ingest/upload"
+            HeardEndpoint.uploadURL(base: "http://192.168.1.50:4327/")?.absoluteString,
+            "http://192.168.1.50:4327/api/v1/ingest/upload"
         )
         XCTAssertEqual(
             HeardEndpoint.healthURL(base: "https://heard.tail.ts.net")?.absoluteString,
@@ -183,7 +184,7 @@ final class HeardSyncKitTests: XCTestCase {
             return (resp, Data(json.utf8))
         }
 
-        let ack1 = try await client.upload(item: item, audioURL: audioURL, baseURL: "http://127.0.0.1:8080", token: "secret-tok")
+        let ack1 = try await client.upload(item: item, audioURL: audioURL, baseURL: "http://127.0.0.1:4327", token: "secret-tok")
         XCTAssertEqual(capturedAuth, "Bearer secret-tok")
         XCTAssertTrue(capturedContentType?.hasPrefix("multipart/form-data; boundary=HeardAnker-") == true)
         let bodyString = String(decoding: try XCTUnwrap(capturedBody), as: UTF8.self)
@@ -200,7 +201,7 @@ final class HeardSyncKitTests: XCTestCase {
             let json = #"{"job_id":"job-1","session_id":"sess-1","asset_id":"asset-1","deduplicated":true,"status":"queued"}"#
             return (resp, Data(json.utf8))
         }
-        let ack2 = try await client.upload(item: item, audioURL: audioURL, baseURL: "http://127.0.0.1:8080", token: "secret-tok")
+        let ack2 = try await client.upload(item: item, audioURL: audioURL, baseURL: "http://127.0.0.1:4327", token: "secret-tok")
         XCTAssertTrue(ack2.deduplicated)
         XCTAssertEqual(ack2.assetId, "asset-1")
 
@@ -210,7 +211,7 @@ final class HeardSyncKitTests: XCTestCase {
             return (resp, Data(#"{"error":"unauthorized"}"#.utf8))
         }
         do {
-            _ = try await client.upload(item: item, audioURL: audioURL, baseURL: "http://127.0.0.1:8080", token: "bad")
+            _ = try await client.upload(item: item, audioURL: audioURL, baseURL: "http://127.0.0.1:4327", token: "bad")
             XCTFail("Expected unauthorized")
         } catch let err as HeardUploadError {
             XCTAssertEqual(err, .unauthorized)
@@ -256,14 +257,14 @@ final class HeardSyncKitTests: XCTestCase {
         // Legacy v1 JSON persisted before promptWifiForLargeFiles existed
         let legacyJSON = """
         {
-          "serverBaseURL": "http://192.168.1.24:8080",
+          "serverBaseURL": "http://192.168.1.24:4327",
           "autoSyncOnCharge": true,
           "autoUploadAfterPull": false,
           "autoDeleteAfterUpload": false
         }
         """
         let decoded = try JSONDecoder().decode(HeardSettings.self, from: Data(legacyJSON.utf8))
-        XCTAssertEqual(decoded.serverBaseURL, "http://192.168.1.24:8080")
+        XCTAssertEqual(decoded.serverBaseURL, "http://192.168.1.24:4327")
         XCTAssertTrue(decoded.autoSyncOnCharge)
         XCTAssertTrue(decoded.promptWifiForLargeFiles)
         XCTAssertFalse(decoded.autoUploadAfterPull)

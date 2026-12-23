@@ -60,6 +60,9 @@ public struct HeardSettings: Codable, Equatable, Sendable {
 }
 
 public enum HeardEndpoint {
+    /// Default HTTP port of `heard` server (`127.0.0.1:4327` / `0.0.0.0:4327`).
+    public static let defaultPort = 4327
+
     public static func normalizedBaseURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
