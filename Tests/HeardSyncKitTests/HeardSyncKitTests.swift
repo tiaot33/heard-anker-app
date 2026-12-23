@@ -249,6 +249,84 @@ final class HeardSyncKitTests: XCTestCase {
 
         XCTAssertFalse(HotspotCapability.hasAutoJoinEntitlement(provisioningData: Data("corrupt".utf8)))
     }
+
+    // MARK: - Large File Transfer Prompt & Wi-Fi Guardrails
+
+    func testHeardSettingsBackwardCompatibleDecodingDefaultsLargeFilePromptToTrue() throws {
+        // Legacy v1 JSON persisted before promptWifiForLargeFiles existed
+        let legacyJSON = """
+        {
+          "serverBaseURL": "http://192.168.1.24:8080",
+          "autoSyncOnCharge": true,
+          "autoUploadAfterPull": false,
+          "autoDeleteAfterUpload": false
+        }
+        """
+        let decoded = try JSONDecoder().decode(HeardSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.serverBaseURL, "http://192.168.1.24:8080")
+        XCTAssertTrue(decoded.autoSyncOnCharge)
+        XCTAssertTrue(decoded.promptWifiForLargeFiles)
+        XCTAssertFalse(decoded.autoUploadAfterPull)
+        XCTAssertFalse(decoded.autoDeleteAfterUpload)
+
+        var updated = decoded
+        updated.promptWifiForLargeFiles = false
+        let roundTrip = try JSONDecoder().decode(HeardSettings.self, from: try JSONEncoder().encode(updated))
+        XCTAssertFalse(roundTrip.promptWifiForLargeFiles)
+    }
+
+    func testLargeTransferAdviceEvaluatesShortVsLargeRecordings() {
+        // 5 min recording (~2.4 MB) -> quick over BLE, should NOT trigger prompt
+        let shortItem = RecordingItem(id: 1_765_700_001, durationMs: 5 * 60 * 1000)
+        XCTAssertNil(LargeTransferAdvice.evaluate(pending: [shortItem]))
+
+        // 15 min recording (~7.2 MB) -> ~3.4 min over 35 KB/s BLE, should NOT trigger prompt
+        let mediumItem = RecordingItem(id: 1_765_700_002, durationMs: 15 * 60 * 1000)
+        XCTAssertNil(LargeTransferAdvice.evaluate(pending: [mediumItem]))
+
+        // Two files totaling 1h 42m 45s (~49.3 MB) -> MUST trigger prompt
+        let long1 = RecordingItem(id: 1_765_700_400, durationMs: (88 * 60 + 15) * 1000)
+        let long2 = RecordingItem(id: 1_765_692_100, durationMs: (14 * 60 + 30) * 1000)
+        let advice = LargeTransferAdvice.evaluate(pending: [long1, long2])
+        XCTAssertNotNil(advice)
+        if let advice {
+            XCTAssertEqual(advice.fileCount, 2)
+            XCTAssertEqual(advice.formattedDuration, "1:42:45")
+            XCTAssertGreaterThan(advice.estimatedMB, 49.0)
+            XCTAssertGreaterThan(advice.bluetoothSeconds, advice.wifiSeconds * 5)
+            XCTAssertGreaterThan(advice.savedSeconds, 1000)
+            XCTAssertGreaterThanOrEqual(advice.speedupFactor, 8)
+            XCTAssertEqual(advice.id, "1765692100-1765700400")
+        }
+
+        // Empty list -> nil
+        XCTAssertNil(LargeTransferAdvice.evaluate(pending: []))
+    }
+
+    func testWifiTransferGuardChecksHardwarePrerequisites() {
+        XCTAssertEqual(
+            WifiTransferGuard.check(isReady: false, pendingDownloadCount: 2, micBattery: 80, recording: false),
+            .notReady
+        )
+        XCTAssertEqual(
+            WifiTransferGuard.check(isReady: true, pendingDownloadCount: 0, micBattery: 80, recording: false),
+            .noPendingDownloads
+        )
+        XCTAssertEqual(
+            WifiTransferGuard.check(isReady: true, pendingDownloadCount: 2, micBattery: 80, recording: true),
+            .recording
+        )
+        XCTAssertEqual(
+            WifiTransferGuard.check(isReady: true, pendingDownloadCount: 2, micBattery: 30, recording: false),
+            .lowBattery(30)
+        )
+        XCTAssertNil(
+            WifiTransferGuard.check(isReady: true, pendingDownloadCount: 2, micBattery: 31, recording: false)
+        )
+        XCTAssertTrue(WifiTransferGuard.BlockReason.recording.isDanger)
+        XCTAssertTrue(WifiTransferGuard.BlockReason.lowBattery(20).isHardwareBlock)
+        XCTAssertFalse(WifiTransferGuard.BlockReason.lowBattery(20).isDanger)
+    }
 }
 
 private final class MockURLProtocol: URLProtocol {

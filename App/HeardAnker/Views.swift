@@ -104,6 +104,25 @@ struct SyncTabView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .sheet(
+                isPresented: Binding(
+                    get: { engine.largeTransferPrompt != nil },
+                    set: { if !$0 { engine.dismissLargeTransferPrompt() } }
+                )
+            ) {
+                if let advice = engine.largeTransferPrompt {
+                    LargeTransferSheet(
+                        advice: advice,
+                        hotspotMode: engine.hotspotMode,
+                        wifiBlockReason: engine.wifiBlockReason,
+                        onUseWifi: { Task { await engine.confirmLargeTransferWithWifi() } },
+                        onUseBLE: { Task { await engine.confirmLargeTransferWithBLE() } },
+                        onCancel: { engine.dismissLargeTransferPrompt() }
+                    )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                }
+            }
         }
     }
 
@@ -153,16 +172,18 @@ struct SyncTabView: View {
                     .buttonStyle(.borderedProminent)
                 } else {
                     Button("蓝牙同步 (\(engine.pendingDownloadCount))") {
-                        Task { await engine.syncAllOverBLE(reason: "手动点击") }
+                        Task { await engine.requestBLESync(reason: "手动点击") }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(engine.isBusy)
+                    .disabled(engine.isBusy || engine.isSwitchingToWifi || engine.pendingDownloadCount == 0 || engine.deviceInfo?.recording == true)
 
-                    Button("Wi-Fi 快传") {
-                        Task { await engine.startManualWifiSync() }
+                    Button {
+                        Task { await engine.startOrSwitchToWifiSync() }
+                    } label: {
+                        Label(engine.isSyncingBLE ? "切换 Wi-Fi 快传" : "Wi-Fi 快传", systemImage: "wifi")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!engine.canStartWifiTransfer)
+                    .disabled(!engine.canStartOrSwitchToWifi)
                 }
 
                 if engine.pendingUploadCount > 0 {
@@ -170,8 +191,14 @@ struct SyncTabView: View {
                         Task { await engine.uploadAllPending() }
                     }
                     .buttonStyle(.bordered)
-                    .disabled(engine.isBusy)
+                    .disabled(engine.isBusy || engine.isSwitchingToWifi)
                 }
+            }
+
+            if let block = engine.wifiBlockReason, block.isHardwareBlock {
+                Label(block.shortMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(block.isDanger ? .red : .orange)
             }
 
             Text("提示：保持 App 在后台勿上滑强杀；国行 4.92 联调期只需在系统设置关闭飞书蓝牙权限即可直连。")
@@ -186,8 +213,8 @@ struct SyncTabView: View {
         switch engine.syncBanner {
         case .idle:
             EmptyView()
-        case let .syncingBLE(fileId, idx, total, fraction, kbps):
-            VStack(alignment: .leading, spacing: 6) {
+        case let .syncingBLE(fileId, idx, total, receivedBytes, expectedBytes, fraction, kbps, remainingSeconds):
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("BLE 拉取 \(idx + 1)/\(total)（#\(fileId)）")
                         .font(.subheadline.bold())
@@ -197,6 +224,52 @@ struct SyncTabView: View {
                         .foregroundStyle(.secondary)
                 }
                 ProgressView(value: fraction)
+                HStack {
+                    if expectedBytes > 0 {
+                        Text(String(format: "已收 %.1f / %.1f MB", Double(receivedBytes) / 1_000_000.0, Double(expectedBytes) / 1_000_000.0))
+                    } else {
+                        Text(String(format: "已收 %.1f MB", Double(receivedBytes) / 1_000_000.0))
+                    }
+                    Spacer()
+                    if let rem = remainingSeconds {
+                        Text("约剩 \(LargeTransferAdvice.formatETA(rem, includeApproxPrefix: false))")
+                    }
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await engine.startOrSwitchToWifiSync() }
+                    } label: {
+                        Label("改用 Wi-Fi 快传", systemImage: "wifi")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(engine.wifiBlockReason != nil || engine.isSwitchingToWifi)
+
+                    Button {
+                        engine.stopBLESync()
+                    } label: {
+                        Label("停止", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(engine.isSwitchingToWifi)
+                }
+
+                if let block = engine.wifiBlockReason, block.isHardwareBlock {
+                    Label(block.shortMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(block.isDanger ? .red : .orange)
+                }
+            }
+            .padding(.vertical, 2)
+        case let .switchingToWifi(msg):
+            HStack(spacing: 10) {
+                ProgressView()
+                Text(msg).font(.subheadline)
             }
         case let .syncingWifi(msg):
             HStack {
@@ -325,6 +398,193 @@ struct RecordingRowView: View {
     }
 }
 
+// MARK: - Large File Transfer Confirmation Sheet
+
+struct LargeTransferSheet: View {
+    let advice: LargeTransferAdvice
+    let hotspotMode: HotspotCapability.Mode
+    let wifiBlockReason: WifiTransferGuard.BlockReason?
+    let onUseWifi: () -> Void
+    let onUseBLE: () -> Void
+    let onCancel: () -> Void
+
+    private var hotspotHintText: String {
+        switch hotspotMode {
+        case .automaticJoin:
+            return "Wi-Fi 快传将由系统弹窗一键自动连接录音豆临时热点，传完自动恢复原网络；若中途断开，已收分片会自动保留。"
+        case .manualJoin:
+            return "当前为免费 Apple ID 签名，Wi-Fi 快传需在「设置 → 无线局域网」临时连录音豆热点，传完自动切回；若中途断开，已收分片自动保留。"
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("检测到较大待拉取录音")
+                            .font(.title3.bold())
+                        Text("建议使用 Wi-Fi 快传，可节省约 \(advice.formattedSavedETA)等待")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(action: onCancel) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭")
+                }
+
+                // 3-column summary metrics
+                HStack(spacing: 0) {
+                    summaryMetric(value: "\(advice.fileCount) 条", label: "待拉取录音")
+                    Divider().frame(height: 28)
+                    summaryMetric(value: advice.formattedDuration, label: "总时长")
+                    Divider().frame(height: 28)
+                    summaryMetric(value: advice.formattedSizeMB, label: "预计体积")
+                }
+                .padding(.vertical, 10)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+
+                // 2-column centered comparison cards
+                HStack(spacing: 10) {
+                    VStack(spacing: 5) {
+                        Label("蓝牙后台拉取", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(advice.formattedBluetoothETA)
+                            .font(.title3.bold().monospacedDigit())
+                        Text("~\(advice.bluetoothKBPerSecond) KB/s · 无需切网")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 8)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(Color(.separator), lineWidth: 1)
+                    )
+
+                    VStack(spacing: 5) {
+                        HStack(spacing: 5) {
+                            Label("Wi-Fi 快传", systemImage: "wifi")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tint)
+                            Text("推荐")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor, in: Capsule())
+                        }
+                        Text(advice.formattedWifiETA)
+                            .font(.title3.bold().monospacedDigit())
+                        Text("~1.5 MB/s · 快约 \(advice.speedupFactor)×")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 8)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(0.14), Color(.secondarySystemGroupedBackground)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        in: RoundedRectangle(cornerRadius: 12)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(Color.accentColor, lineWidth: 1.5)
+                    )
+                }
+
+                // Hotspot mode note
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "wifi")
+                        .font(.subheadline)
+                        .foregroundStyle(.tint)
+                        .padding(.top, 1)
+                    Text(hotspotHintText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+
+                if let block = wifiBlockReason, block.isHardwareBlock {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .padding(.top, 1)
+                        Text(block.detailMessage)
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(block.isDanger ? .red : .orange)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        (block.isDanger ? Color.red : Color.orange).opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 10)
+                    )
+                }
+
+                VStack(spacing: 8) {
+                    Button(action: onUseWifi) {
+                        Label("使用 Wi-Fi 快传（\(advice.formattedWifiETA)）", systemImage: "wifi")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(wifiBlockReason != nil)
+
+                    Button(action: onUseBLE) {
+                        Text("继续蓝牙后台拉取（\(advice.formattedBluetoothETA)）")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+
+                    Button("暂不拉取", action: onCancel)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 2)
+                }
+                .padding(.top, 2)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 16)
+        }
+        .background(Color(.systemGroupedBackground))
+    }
+
+    private func summaryMetric(value: String, label: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.subheadline.bold().monospacedDigit())
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 // MARK: - Manual Wi-Fi Sheet (Free Apple ID)
 
 struct ManualWifiSheet: View {
@@ -436,6 +696,7 @@ struct SettingsTabView: View {
 
                 Section("同步与安全策略") {
                     Toggle("放回充电盒时自动蓝牙拉取", isOn: $engine.settings.autoSyncOnCharge)
+                    Toggle("大文件优先提醒 Wi-Fi 快传（≥15 MB）", isOn: $engine.settings.promptWifiForLargeFiles)
                     Toggle("本地全解码校验后自动上传 heard", isOn: $engine.settings.autoUploadAfterPull)
                     Toggle("收到 heard ACK 后自动删机（慎开）", isOn: $engine.settings.autoDeleteAfterUpload)
                     LabeledContent("Wi-Fi 快传模式") {

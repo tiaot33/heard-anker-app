@@ -6,6 +6,7 @@ import Security
 public struct HeardSettings: Codable, Equatable, Sendable {
     public var serverBaseURL: String
     public var autoSyncOnCharge: Bool
+    public var promptWifiForLargeFiles: Bool
     public var autoUploadAfterPull: Bool
     /// Defaults to false: pull & upload only; user deletes from recorder manually after verifying.
     public var autoDeleteAfterUpload: Bool
@@ -13,13 +14,32 @@ public struct HeardSettings: Codable, Equatable, Sendable {
     public init(
         serverBaseURL: String = "",
         autoSyncOnCharge: Bool = true,
+        promptWifiForLargeFiles: Bool = true,
         autoUploadAfterPull: Bool = true,
         autoDeleteAfterUpload: Bool = false
     ) {
         self.serverBaseURL = serverBaseURL
         self.autoSyncOnCharge = autoSyncOnCharge
+        self.promptWifiForLargeFiles = promptWifiForLargeFiles
         self.autoUploadAfterPull = autoUploadAfterPull
         self.autoDeleteAfterUpload = autoDeleteAfterUpload
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case serverBaseURL
+        case autoSyncOnCharge
+        case promptWifiForLargeFiles
+        case autoUploadAfterPull
+        case autoDeleteAfterUpload
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.serverBaseURL = try c.decodeIfPresent(String.self, forKey: .serverBaseURL) ?? ""
+        self.autoSyncOnCharge = try c.decodeIfPresent(Bool.self, forKey: .autoSyncOnCharge) ?? true
+        self.promptWifiForLargeFiles = try c.decodeIfPresent(Bool.self, forKey: .promptWifiForLargeFiles) ?? true
+        self.autoUploadAfterPull = try c.decodeIfPresent(Bool.self, forKey: .autoUploadAfterPull) ?? true
+        self.autoDeleteAfterUpload = try c.decodeIfPresent(Bool.self, forKey: .autoDeleteAfterUpload) ?? false
     }
 
     public static let defaultsKey = "heard.anker.settings.v1"
