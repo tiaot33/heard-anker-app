@@ -10,14 +10,23 @@ on:
         description: 'Release tag to build & publish (e.g. v0.1.0; defaults to git ref)'
         required: false
         type: string
+      runner:
+        description: 'macOS runner label (defaults to Apple Silicon macos-15)'
+        required: false
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
+          - macos-latest
 
 permissions:
   contents: write
 
 jobs:
   release:
-    # Use macos-15-intel to avoid GitHub's macOS arm64 runner queue crunch (still compiles arm64 iOS binaries)
-    runs-on: macos-15-intel
+    # Use Apple Silicon runner (macos-15) by default; override via workflow_dispatch if needed
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
