@@ -26,6 +26,22 @@ public struct HeardUploadAck: Codable, Equatable, Sendable {
         self.deduplicated = deduplicated
         self.uploadedAt = uploadedAt
     }
+
+    /// Canonical server-side record identifier: prefers non-empty `assetId`, falling back to non-empty `rawRecordingId` (Lifelog `role: "raw"` mode).
+    public var verifiedIdentifier: String? {
+        let trimmedAsset = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAsset.isEmpty {
+            return trimmedAsset
+        }
+        if let trimmedRaw = rawRecordingId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedRaw.isEmpty {
+            return trimmedRaw
+        }
+        return nil
+    }
+
+    public var isVerified: Bool {
+        verifiedIdentifier != nil
+    }
 }
 
 public enum UploadState: Codable, Equatable, Sendable {
@@ -103,12 +119,56 @@ public struct RecordingItem: Codable, Identifiable, Equatable, Sendable {
     public var recordingFile: RecordingFile {
         RecordingFile(id: id, endTime: endTime, durationMs: durationMs)
     }
+
+    /// Real disk file size in bytes when downloaded, or estimated 64 kbps Opus payload size when not yet downloaded.
+    public var displaySizeBytes: Int64 {
+        if let actual = fileSizeBytes, actual > 0 {
+            return actual
+        }
+        return Int64(SyncEstimate.audioBytes(durationMs: Double(durationMs)).rounded())
+    }
+
+    public var formattedSize: String {
+        Self.formatByteSize(displaySizeBytes)
+    }
+
+    public static func formatByteSize(_ bytes: Int64) -> String {
+        let b = max(0, Double(bytes))
+        if b >= 1_000_000 {
+            return String(format: "%.1f MB", b / 1_000_000.0)
+        } else if b >= 1_000 {
+            return String(format: "%.0f KB", b / 1_000.0)
+        } else {
+            return "\(Int(b)) B"
+        }
+    }
 }
 
 public struct MarksSidecar: Codable, Equatable, Sendable {
     public let fileId: UInt32
     public let startedAt: String
     public let marksSeconds: [Double]
+}
+
+public enum SpoolFinalizeError: Error, Equatable, LocalizedError, CustomStringConvertible {
+    case corruptedCache(String)
+    case decodeVerificationFailed
+
+    public var description: String {
+        switch self {
+        case let .corruptedCache(reason):
+            return "下载校验被拒绝：\(reason)"
+        case .decodeVerificationFailed:
+            return "本地 Ogg Opus 全量解码校验失败"
+        }
+    }
+
+    public var errorDescription: String? { description }
+}
+
+public enum SpoolFinalizeDisposition: Equatable, Sendable {
+    case completed(decodedSeconds: Double, frames: Int, filled: Int, marksCount: Int, sha256Prefix: String)
+    case preservedPartial(stopBatch: Bool, notice: String?)
 }
 
 /// Persists downloaded audio metadata, double-tap marks, and heard upload ACKs in a single atomic JSON index.
@@ -160,13 +220,40 @@ public final class RecordingStore {
         items.first { $0.id == id }
     }
 
+    /// Lightweight O(1) `stat`-based estimate of cached partial download progress (`0.0...1.0`) from `<id>.part`.
+    /// Each record in `FrameSpool` is `FrameSpool.recordSize` (164 bytes = 4-byte `seq` + 160-byte 20ms Opus frame).
+    /// Returns `nil` when already downloaded, when no `.part` file exists, when `< 1` complete record is present, or when `durationMs == 0`.
+    public func cachedSpoolFraction(for item: RecordingItem) -> Double? {
+        guard !item.downloaded else { return nil }
+        return Self.estimateSpoolFraction(spoolURL: spoolURL(for: item.id), durationMs: item.durationMs)
+    }
+
+    public static func estimateSpoolFraction(spoolURL: URL, durationMs: UInt32) -> Double? {
+        guard durationMs > 0,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: spoolURL.path),
+              let rawSize = (attrs[.size] as? NSNumber)?.int64Value,
+              rawSize >= Int64(FrameSpool.recordSize) else {
+            return nil
+        }
+        let cachedFrames = Double(rawSize / Int64(FrameSpool.recordSize))
+        let expectedFrames = Double(durationMs) / 20.0
+        guard expectedFrames > 0, cachedFrames > 0 else { return nil }
+        return min(1.0, max(0.0, cachedFrames / expectedFrames))
+    }
+
     public func pendingDownloads() -> [RecordingItem] {
         items.filter { $0.onRecorder && !$0.downloaded }.sorted { $0.id > $1.id }
     }
 
-    public func pendingUploads() -> [RecordingItem] {
-        items.filter {
-            $0.downloaded && !$0.uploadState.isUploaded && fm.fileExists(atPath: audioURL(for: $0.id).path)
+    public func pendingUploads(includeFailed: Bool = true) -> [RecordingItem] {
+        items.filter { item in
+            guard item.downloaded, !item.uploadState.isUploaded, fm.fileExists(atPath: audioURL(for: item.id).path) else {
+                return false
+            }
+            if !includeFailed, case .failed = item.uploadState {
+                return false
+            }
+            return true
         }.sorted { $0.id < $1.id }
     }
 
@@ -280,6 +367,126 @@ public final class RecordingStore {
         try? fm.removeItem(at: spoolURL(for: fileId).appendingPathExtension("marks"))
     }
 
+    /// Safely finalizes a `FrameSpool` download attempt off the main thread:
+    /// - Preserves `.part` and `.marks` whenever the recorder reports transient busy (`deviceError`, e.g. `err=4`),
+    ///   residual stream (`wrongFile`, `resumeMismatch`), or connection interruption (`TransferRecovery.keepsPartial`).
+    /// - Executes heavy Ogg muxing, full Opus decode duration verification, and SHA-256 streaming digest on a detached
+    ///   background utility task so 70–150 MB recordings never block `@MainActor`.
+    public func finalizeSpoolDownload(
+        item: RecordingItem,
+        spool: FrameSpool,
+        result: DownloadResult,
+        deviceSerial: String?,
+        deviceName: String?,
+        onBeginVerifying: (@MainActor @Sendable () -> Void)? = nil
+    ) async throws -> SpoolFinalizeDisposition {
+        let partURL = spoolURL(for: item.id)
+        let partMarksURL = partURL.appendingPathExtension("marks")
+
+        switch result.stop {
+        case .deviceError:
+            await Task.detached(priority: .utility) { spool.close() }.value
+            let errLabel = result.head.map { "err=\($0.errorCode)" } ?? "设备忙"
+            return .preservedPartial(
+                stopBatch: true,
+                notice: "录音豆正忙（\(errLabel)），已保留断点缓存，稍后自动续传"
+            )
+        case .wrongFile, .resumeMismatch:
+            await Task.detached(priority: .utility) { spool.close() }.value
+            return .preservedPartial(
+                stopBatch: true,
+                notice: "录音豆仍在清理上一条传输流，已保留断点缓存，稍后续传"
+            )
+        default:
+            break
+        }
+
+        if case let .rejected(reason) = result.check.verdict {
+            let hasCorruptCachedFrames = result.received.count >= 50
+                && result.tocConsistency < DownloadCheck.minTOCConsistency
+            let shouldKeep = TransferRecovery.keepsPartial(stop: result.stop, verdict: result.check.verdict)
+                && !hasCorruptCachedFrames
+            await Task.detached(priority: .utility) {
+                spool.close()
+                if !shouldKeep {
+                    try? FileManager.default.removeItem(at: partURL)
+                    try? FileManager.default.removeItem(at: partMarksURL)
+                }
+            }.value
+            if shouldKeep {
+                let shouldStopBatch = result.stop == .disconnected || result.stop == .cancelled || result.stop == .clockJump
+                return .preservedPartial(
+                    stopBatch: shouldStopBatch,
+                    notice: "下载暂未完成：\(reason)（已保留断点缓存）"
+                )
+            }
+            throw SpoolFinalizeError.corruptedCache(reason)
+        }
+
+        guard result.check.verdict.isUsable, let firstSeq = result.received.first, let lastSeq = result.received.last else {
+            await Task.detached(priority: .utility) { spool.close() }.value
+            let shouldStopBatch = result.stop == .cancelled || result.stop == .disconnected || result.stop == .clockJump
+            return .preservedPartial(stopBatch: shouldStopBatch, notice: nil)
+        }
+
+        await onBeginVerifying?()
+
+        let dest = audioURL(for: item.id)
+        let frameCount = max(result.check.expectedFrames, Int(lastSeq - firstSeq) + 1)
+
+        let verified = try await Task.detached(priority: .utility) { () -> (
+            frames: Int,
+            filled: Int,
+            decodedSeconds: Double,
+            shaHex: String,
+            fileSize: Int64,
+            markSeconds: [Double]
+        ) in
+            dispatchPrecondition(condition: .notOnQueue(.main))
+            let markSeqs = spool.marks
+            let written: (frames: Int, filled: Int)
+            do {
+                written = try spool.writeOgg(to: dest, first: firstSeq, count: frameCount)
+                spool.close()
+            } catch {
+                spool.close()
+                throw error
+            }
+
+            guard let decodedSeconds = LocalAudio.decodedSeconds(dest), decodedSeconds > 0 else {
+                try? FileManager.default.removeItem(at: dest)
+                throw SpoolFinalizeError.decodeVerificationFailed
+            }
+
+            let digest = try FileDigest.sha256Hex(of: dest)
+            let markSeconds = markSeqs.map { SliceFlags.seconds(seq: $0, firstSeq: firstSeq) }
+            return (written.frames, written.filled, decodedSeconds, digest.hex, digest.size, markSeconds)
+        }.value
+
+        try recordCompletedDownload(
+            file: item.recordingFile,
+            verifiedDuration: verified.decodedSeconds,
+            sha256: verified.shaHex,
+            fileSize: verified.fileSize,
+            marks: verified.markSeconds,
+            deviceSerial: deviceSerial,
+            deviceName: deviceName
+        )
+
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: partURL)
+            try? FileManager.default.removeItem(at: partMarksURL)
+        }.value
+
+        return .completed(
+            decodedSeconds: verified.decodedSeconds,
+            frames: verified.frames,
+            filled: verified.filled,
+            marksCount: verified.markSeconds.count,
+            sha256Prefix: String(verified.shaHex.prefix(12))
+        )
+    }
+
     private func upsert(_ updated: RecordingItem) {
         if let idx = items.firstIndex(where: { $0.id == updated.id }) {
             items[idx] = updated
@@ -296,13 +503,28 @@ public final class RecordingStore {
             items = []
             return
         }
-        // Reset any interrupted in-flight uploading state from a prior process crash/kill
+        var didMutate = false
         for i in decoded.indices {
+            // Reset any interrupted in-flight uploading state from a prior process crash/kill
             if case .uploading = decoded[i].uploadState {
                 decoded[i].uploadState = .pendingUpload
+                didMutate = true
+            }
+            // Backfill missing fileSizeBytes via O(1) stat if downloaded Ogg exists on disk
+            if decoded[i].downloaded, (decoded[i].fileSizeBytes == nil || decoded[i].fileSizeBytes == 0) {
+                let path = audioURL(for: decoded[i].id).path
+                if let attrs = try? fm.attributesOfItem(atPath: path),
+                   let size = (attrs[.size] as? NSNumber)?.int64Value,
+                   size > 0 {
+                    decoded[i].fileSizeBytes = size
+                    didMutate = true
+                }
             }
         }
         items = decoded.sorted { $0.id > $1.id }
+        if didMutate {
+            save()
+        }
     }
 
     private func save() {

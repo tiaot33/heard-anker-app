@@ -5,9 +5,9 @@ import OpenBeanKit
 
 /// Two-phase recorder deletion gate:
 /// 1) Local file must exist and pass full Opus decode duration verification (`OpenBeanKit.DeletePolicy`).
-/// 2) Remote `heard` server must have returned a verified upload ACK (`assetId` non-empty).
+/// 2) Remote `heard` server must have returned a verified upload ACK (`assetId` or `rawRecordingId` non-empty).
 public enum TwoPhaseDeletePolicy {
-    public enum Refusal: Error, Equatable, CustomStringConvertible {
+    public enum Refusal: Error, Equatable, LocalizedError, CustomStringConvertible {
         case localGate(DeletePolicy.Refusal)
         case notUploaded
 
@@ -17,6 +17,8 @@ public enum TwoPhaseDeletePolicy {
             case .notUploaded: return "尚未收到 heard 服务端上传确认，禁止删除录音豆原音"
             }
         }
+
+        public var errorDescription: String? { description }
     }
 
     public static func check(
@@ -35,7 +37,7 @@ public enum TwoPhaseDeletePolicy {
         ) {
             return .localGate(localRefusal)
         }
-        guard let ack = item.uploadState.ack, !ack.assetId.isEmpty else {
+        guard let ack = item.uploadState.ack, ack.isVerified else {
             return .notUploaded
         }
         return nil

@@ -63,6 +63,59 @@ final class BindingTests: XCTestCase {
         XCTAssertNil(BindingCredentials.load(from: url))
     }
 
+    func testMultibyte64UTF8BytesNeverCrashesAndRejectsNonASCIIHex() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("openbean-binding-utf8-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("d3200-auth.json")
+
+        // All of these have utf8.count == 64 (or odd Character counts) and previously risked String.Index out-of-bounds
+        let malformed64ByteInputs: [String] = [
+            String(repeating: "0", count: 62) + "é",          // 62 + 2 = 64 UTF-8 bytes, 63 Characters (odd!)
+            "é" + String(repeating: "a", count: 62),          // 2 + 62 = 64 UTF-8 bytes, 63 Characters
+            String(repeating: "0", count: 61) + "中",         // 61 + 3 = 64 UTF-8 bytes, 62 Characters
+            String(repeating: "0", count: 60) + "🙂",         // 60 + 4 = 64 UTF-8 bytes, 61 Characters (odd!)
+            String(repeating: "0", count: 30) + "\r\n" + String(repeating: "0", count: 32), // CRLF single grapheme cluster = 63 Characters, 64 bytes
+            String(repeating: "a", count: 61) + "a\u{0301}",  // combining accent = 64 UTF-8 bytes, 62 Characters
+            "+1" + String(repeating: "0", count: 62),         // 64 ASCII bytes with '+' sign
+        ]
+
+        for badHex in malformed64ByteInputs {
+            XCTAssertEqual(badHex.utf8.count, 64)
+            XCTAssertNil(Binding.parseKeyHex(badHex), "Should reject \(badHex.debugDescription)")
+
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "accountId": account,
+                "bindingKeyHex": badHex,
+            ])
+            try payload.write(to: url)
+            XCTAssertNil(BindingCredentials.load(from: url), "load(from:) should return nil for \(badHex.debugDescription)")
+
+            XCTAssertThrowsError(try Binding.parseCredentials(accountId: account, bindingKeyHex: badHex))
+        }
+
+        // Valid mixed-case hex with surrounding whitespace succeeds
+        let validHex = "  " + (0..<32).map { String(format: $0 % 2 == 0 ? "%02x" : "%02X", $0) }.joined() + "\n"
+        let parsed = try Binding.parseCredentials(accountId: "  \(account) \n", bindingKeyHex: validHex)
+        XCTAssertEqual(parsed.accountId, account)
+        XCTAssertEqual(parsed.key, (0..<32).map { UInt8($0) })
+
+        // Specific validation errors & LocalizedError descriptions
+        XCTAssertThrowsError(try Binding.parseCredentials(accountId: "   ", bindingKeyHex: validHex)) { err in
+            XCTAssertEqual(err as? BindingValidationError, .invalidAccountId)
+            XCTAssertEqual(err.localizedDescription, BindingValidationError.invalidAccountId.description)
+        }
+        XCTAssertThrowsError(try Binding.parseCredentials(accountId: account, bindingKeyHex: "abcd")) { err in
+            XCTAssertEqual(err as? BindingValidationError, .invalidKeyLength)
+            XCTAssertEqual(err.localizedDescription, BindingValidationError.invalidKeyLength.description)
+        }
+        let badASCIIHex = String(repeating: "g", count: 64)
+        XCTAssertThrowsError(try Binding.parseCredentials(accountId: account, bindingKeyHex: badASCIIHex)) { err in
+            XCTAssertEqual(err as? BindingValidationError, .invalidKeyHex)
+            XCTAssertEqual(err.localizedDescription, BindingValidationError.invalidKeyHex.description)
+        }
+    }
+
     /// 固件 03.68 的 1A/0E：条数、每条 8 字节（文件号、时长毫秒）、最后 8 个字节
     func testFileListWithoutEndTime() {
         let payload: [UInt8] = [0x01, 0x00, 0xC7, 0x30, 0x13, 0x6B, 0x60, 0x31, 0x00, 0x00] + [UInt8](repeating: 0, count: 8)

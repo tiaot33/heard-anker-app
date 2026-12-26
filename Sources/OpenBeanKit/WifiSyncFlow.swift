@@ -36,7 +36,7 @@ extension WifiExport: WifiTransport {
     }
 }
 
-public enum WifiSyncError: Error, Equatable, CustomStringConvertible {
+public enum WifiSyncError: Error, Equatable, LocalizedError, CustomStringConvertible {
     /// 1A/05 的回包里没有地址
     case noAddress
     /// 用户在系统的「加入网络」弹窗里点了取消
@@ -66,6 +66,8 @@ public enum WifiSyncError: Error, Equatable, CustomStringConvertible {
         case .dropped: return "the Wi‑Fi connection dropped"
         }
     }
+
+    public var errorDescription: String? { description }
 }
 
 /// 流程走到哪一步（界面按平台翻成文案）
@@ -76,6 +78,49 @@ public enum WifiSyncStep: Equatable, Sendable {
     case downloading(index: Int, count: Int, percent: Int)
     case leaving
     case waitingForBluetooth
+}
+
+/// 经 Wi‑Fi 下载单个文件时的实时遥测快照（供界面展示速率、已收字节与剩余时间）
+public struct WifiDownloadTelemetry: Equatable, Sendable {
+    public let fileId: UInt32
+    public let index: Int
+    public let total: Int
+    public let receivedBytes: Int
+    public let expectedBytes: Int
+    public let bytesThisAttempt: Int
+    public let elapsed: Double
+
+    public init(
+        fileId: UInt32,
+        index: Int,
+        total: Int,
+        receivedBytes: Int,
+        expectedBytes: Int,
+        bytesThisAttempt: Int,
+        elapsed: Double
+    ) {
+        self.fileId = fileId
+        self.index = index
+        self.total = total
+        self.receivedBytes = receivedBytes
+        self.expectedBytes = expectedBytes
+        self.bytesThisAttempt = bytesThisAttempt
+        self.elapsed = elapsed
+    }
+
+    public var fraction: Double {
+        guard expectedBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(receivedBytes) / Double(expectedBytes)))
+    }
+
+    public var bytesPerSecond: Double {
+        guard elapsed > 0.3, bytesThisAttempt > 0 else { return 0 }
+        return Double(bytesThisAttempt) / elapsed
+    }
+
+    public var kbps: Double {
+        bytesPerSecond / 1024.0
+    }
 }
 
 public struct WifiSyncFlow {
@@ -128,6 +173,7 @@ public struct WifiSyncFlow {
                     spool: (UInt32) async throws -> FrameSpool,
                     shouldCancel: @escaping () async -> Bool = { false },
                     step: @escaping (WifiSyncStep) async -> Void,
+                    onProgress: ((WifiDownloadTelemetry) async -> Void)? = nil,
                     fileDone: (UInt32, DownloadResult, FrameSpool) async -> Void) async -> Report {
         var report = Report()
         await step(.openingHotspot)
@@ -155,7 +201,7 @@ public struct WifiSyncFlow {
             report.joinSeconds = now().timeIntervalSince(tj)
             log(String(format: "已加入热点，用了 %.1f 秒", report.joinSeconds!))
             try await transfer(files: files, endpoint: ep, spool: spool, shouldCancel: shouldCancel, step: step,
-                               fileDone: fileDone, report: &report)
+                               onProgress: onProgress, fileDone: fileDone, report: &report)
             report.stage = .finished
         } catch {
             if !report.joined { log(String(format: "加入热点失败（%.1f 秒）：%@", now().timeIntervalSince(tj), "\(error)")) }
@@ -172,6 +218,7 @@ public struct WifiSyncFlow {
                           spool: (UInt32) async throws -> FrameSpool,
                           shouldCancel: @escaping () async -> Bool,
                           step: @escaping (WifiSyncStep) async -> Void,
+                          onProgress: ((WifiDownloadTelemetry) async -> Void)?,
                           fileDone: (UInt32, DownloadResult, FrameSpool) async -> Void,
                           report: inout Report) async throws {
         report.stage = .connecting
@@ -187,9 +234,27 @@ public struct WifiSyncFlow {
                 let sp = try await spool(f.id)
                 let before = sp.count
                 await step(.downloading(index: n, count: files.count, percent: 0))
+                await onProgress?(WifiDownloadTelemetry(
+                    fileId: f.id,
+                    index: n,
+                    total: files.count,
+                    receivedBytes: before * OggOpus.frameSize,
+                    expectedBytes: f.audioBytes,
+                    bytesThisAttempt: 0,
+                    elapsed: 0
+                ))
                 let r = try await w.fetch(f, spool: sp, shouldCancel: shouldCancel) { p in
                     let pct = p.expected > 0 ? min(100, Int(Double(p.received) / Double(p.expected) * 100)) : 0
                     await step(.downloading(index: n, count: files.count, percent: pct))
+                    await onProgress?(WifiDownloadTelemetry(
+                        fileId: f.id,
+                        index: n,
+                        total: files.count,
+                        receivedBytes: p.received,
+                        expectedBytes: p.expected > 0 ? p.expected : f.audioBytes,
+                        bytesThisAttempt: p.thisAttempt,
+                        elapsed: p.elapsed
+                    ))
                 }
                 let kbps = Double(r.bytesThisAttempt) / 1024 / max(r.seconds, 0.1)
                 log(String(format: "Wi‑Fi 文件 %u（%d/%d）：%@；原有 %d 片，%.0f KB/s", f.id, n + 1, files.count,

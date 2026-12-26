@@ -143,4 +143,46 @@ final class DeleteTests: XCTestCase {
     func testDecodedSecondsOfMissingFile() {
         XCTAssertNil(LocalAudio.decodedSeconds(URL(fileURLWithPath: "/nonexistent/audio.ogg")))
     }
+
+    func testLocalizedErrorDescriptionsMatchCustomDescriptions() {
+        let cases: [(any Error, String)] = [
+            (LinkError.bluetooth("蓝牙已关闭"), "蓝牙不可用：蓝牙已关闭"),
+            (LinkError.timeout("握手"), "超时：握手"),
+            (LinkError.disconnected, "连接断开"),
+            (LinkError.missing("安克录音豆"), "没找到 安克录音豆"),
+            (WifiSyncError.noAddress, "no Wi‑Fi address from the recorder"),
+            (WifiSyncError.userDenied, "Joining the recorder's Wi‑Fi was cancelled"),
+            (WifiSyncError.joinFailed("timeout"), "couldn't join the recorder's Wi‑Fi: timeout"),
+            (WifiSyncError.notOnHotspot, "not on the recorder's Wi‑Fi"),
+            (WifiSyncError.localNetworkDenied, "Local Network access is off"),
+            (WifiSyncError.unreachable, "the recorder's Wi‑Fi doesn't answer"),
+            (WifiSyncError.cancelled, "cancelled"),
+            (WifiSyncError.dropped, "the Wi‑Fi connection dropped"),
+            (DeletePolicy.Refusal.busy, "正在同步或语音输入，稍后再删"),
+            (DeletePolicy.Refusal.recording, "录音豆正在录音，录完再删"),
+            (DeletePolicy.Refusal.notOnRecorder, "录音豆上已经没有这条录音"),
+            (DeletePolicy.Refusal.notDownloaded, "还没下载到本机，不能删"),
+            (DeletePolicy.Refusal.localAudioMissing, "本机的音频文件不存在或无法解码，不能删"),
+            (DeletePolicy.Refusal.emptyRecording, "设备上这条录音时长为 0，无法核对，不能删"),
+            (DeletePolicy.Refusal.durationMismatch(local: 12.0, expected: 30.0), "本机音频 12.0 秒，设备上 30.0 秒，对不上，不能删"),
+            (DictationDeletePolicy.Refusal.busy, "连接正忙"),
+            (DictationDeletePolicy.Refusal.recording, "录音豆正在录音"),
+            (DictationDeletePolicy.Refusal.notStartedByApp, "不是 App 发的开始命令"),
+            (DictationDeletePolicy.Refusal.recorderWasRecording, "开始前录音豆就在录音（或读不到状态）"),
+            (DictationDeletePolicy.Refusal.notProvenNew, "没有证据说明是这次新建的文件（猜的或续写的）"),
+            (DictationDeletePolicy.Refusal.notOnRecorder, "录音豆上没有这个文件"),
+            (DictationDeletePolicy.Refusal.tooLong(device: 25.0, session: 10.0), "设备上 25.0 秒，本次只有 10.0 秒，对不上"),
+            (DeleteError.refused(.notDownloaded), "还没下载到本机，不能删"),
+            (DeleteError.rejected(status: 0xFF), "录音豆拒绝删除（status=FF）"),
+            (DeleteError.stillPresent(42), "删除后录音豆上仍有 42"),
+            (DeleteError.othersMissing([1, 3]), "删除后另外 2 条录音也不见了：1, 3"),
+            (CryptoError.badDevicePublicKey, "设备公钥无法解析"),
+            (CryptoError.noSession, "还没有会话密钥，先做 ECDH 握手"),
+        ]
+
+        for (err, expected) in cases {
+            XCTAssertEqual(err.localizedDescription, expected)
+            XCTAssertFalse(err.localizedDescription.contains("OpenBeanKit."))
+        }
+    }
 }

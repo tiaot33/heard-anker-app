@@ -60,7 +60,7 @@ final class WifiSyncFlowTests: XCTestCase {
 
     private let ep = SoftAPEndpoint(ip: "192.168.43.1", port: 443)
 
-    private func flow(_ j: Journal, joiner: FakeJoiner? = nil, transport: FakeTransport? = nil,
+    private func flow(_ j: Journal, joiner: FakeJoiner? = nil, transport: WifiTransport? = nil,
                       openError: Error? = nil) -> WifiSyncFlow {
         let t = transport ?? FakeTransport(j)
         var f = WifiSyncFlow(openHotspot: { [ep] in
@@ -275,5 +275,120 @@ final class WifiSyncFlowTests: XCTestCase {
         // 1A/05 回包：IP 倒序在 9–12，端口小端在 13–14
         let r: [UInt8] = [0x09, 0xFF, 0, 0, 0x01, 0x1A, 0x05, 0x10, 0x00, 0x01, 0x2B, 0xA8, 0xC0, 0xBB, 0x01, 0x00]
         XCTAssertEqual(SoftAPEndpoint(frame: r), SoftAPEndpoint(ip: "192.168.43.1", port: 443))
+    }
+
+    // MARK: 实时下载遥测（onProgress）与旧 step 回调兼容
+
+    final class TelemetryTransport: WifiTransport {
+        func open() async throws {}
+        func fetch(_ file: RecordingFile, spool: FrameSpool, shouldCancel: @escaping () async -> Bool,
+                   progress: @escaping (DownloadProgress) async -> Void) async throws -> DownloadResult {
+            if file.id == 101 {
+                await progress(DownloadProgress(received: 8_000, expected: 16_000, thisAttempt: 6_400, elapsed: 0.5))
+                await progress(DownloadProgress(received: 16_000, expected: 16_000, thisAttempt: 14_400, elapsed: 1.0))
+            } else {
+                // expected == 0 时应回退使用 file.audioBytes
+                await progress(DownloadProgress(received: 8_000, expected: 0, thisAttempt: 8_000, elapsed: 0.8))
+            }
+            return DownloadResult(
+                fileId: file.id,
+                head: nil,
+                offset: 0,
+                fromSeq: 0,
+                firstSliceSeq: 0,
+                received: SeqRanges(),
+                newFrames: 50,
+                gotDone: true,
+                seconds: 1.0,
+                stop: .done,
+                check: DownloadCheck.Result(verdict: .complete, expectedFrames: 50, firstSeq: 0, missing: 0),
+                tocConsistency: 1
+            )
+        }
+        func close() async {}
+    }
+
+    func testRichDownloadTelemetryCallbackAndBackwardsCompatibility() async throws {
+        // 预先在 101.part 写入 10 帧缓存（10 * 160 = 1600 字节），验证初始遥测快照包含已有断点字节数
+        let preSpool = try FrameSpool(url: dir.appendingPathComponent("101.part"), keepExisting: false)
+        let dummyFrame = [UInt8](repeating: 0x78, count: OggOpus.frameSize)
+        for seq in 0..<10 {
+            XCTAssertTrue(preSpool.put(seq: UInt32(seq), frame: dummyFrame))
+        }
+        preSpool.close()
+
+        let j = Journal()
+        let f = flow(j, transport: TelemetryTransport())
+        let testFiles = [
+            RecordingFile(id: 101, endTime: nil, durationMs: 2_000), // audioBytes = 16_000
+            RecordingFile(id: 102, endTime: nil, durationMs: 1_000), // audioBytes = 8_000
+        ]
+
+        var steps: [WifiSyncStep] = []
+        var snapshots: [WifiDownloadTelemetry] = []
+        var completedIds: [UInt32] = []
+
+        let report = await f.run(
+            files: testFiles,
+            spool: { id in
+                try FrameSpool(url: self.dir.appendingPathComponent("\(id).part"), keepExisting: true)
+            },
+            step: { steps.append($0) },
+            onProgress: { snapshots.append($0) },
+            fileDone: { id, _, sp in
+                sp.close()
+                completedIds.append(id)
+            }
+        )
+
+        XCTAssertNil(report.failure)
+        XCTAssertEqual(report.stage, WifiSyncFlow.Stage.finished)
+        XCTAssertEqual(completedIds, [101, 102])
+
+        // 旧版 WifiSyncStep 顺序保持完全兼容
+        XCTAssertEqual(Array(steps.prefix(3)), [.openingHotspot, .joining, .connecting])
+        XCTAssertTrue(steps.contains(.downloading(index: 0, count: 2, percent: 0)))
+        XCTAssertTrue(steps.contains(.downloading(index: 0, count: 2, percent: 50)))
+        XCTAssertTrue(steps.contains(.downloading(index: 0, count: 2, percent: 100)))
+        XCTAssertEqual(steps.last, .leaving)
+
+        // 新版 WifiDownloadTelemetry：文件 101 共 3 次（初始 + 50% + 100%），文件 102 共 2 次（初始 + 100%）
+        XCTAssertEqual(snapshots.count, 5)
+
+        let init101 = snapshots[0]
+        XCTAssertEqual(init101.fileId, 101)
+        XCTAssertEqual(init101.index, 0)
+        XCTAssertEqual(init101.total, 2)
+        XCTAssertEqual(init101.receivedBytes, 10 * OggOpus.frameSize)
+        XCTAssertEqual(init101.expectedBytes, 16_000)
+        XCTAssertEqual(init101.fraction, 0.1, accuracy: 0.0001)
+        XCTAssertEqual(init101.kbps, 0, accuracy: 0.0001)
+
+        let mid101 = snapshots[1]
+        XCTAssertEqual(mid101.fraction, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(mid101.bytesPerSecond, 12_800, accuracy: 0.01)
+        XCTAssertEqual(mid101.kbps, 12.5, accuracy: 0.01)
+
+        let end101 = snapshots[2]
+        XCTAssertEqual(end101.fraction, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(end101.kbps, 14_400.0 / 1024.0, accuracy: 0.01)
+
+        let end102 = snapshots[4]
+        XCTAssertEqual(end102.fileId, 102)
+        XCTAssertEqual(end102.index, 1)
+        XCTAssertEqual(end102.expectedBytes, 8_000, "p.expected 为 0 时应回退使用 file.audioBytes")
+        XCTAssertEqual(end102.fraction, 1.0, accuracy: 0.0001)
+
+        // 边界值校验
+        let zeroExpected = WifiDownloadTelemetry(
+            fileId: 1, index: 0, total: 1, receivedBytes: 100, expectedBytes: 0, bytesThisAttempt: 100, elapsed: 0.2
+        )
+        XCTAssertEqual(zeroExpected.fraction, 0)
+        XCTAssertEqual(zeroExpected.kbps, 0)
+
+        let overExpected = WifiDownloadTelemetry(
+            fileId: 1, index: 0, total: 1, receivedBytes: 250, expectedBytes: 100, bytesThisAttempt: 250, elapsed: 1.0
+        )
+        XCTAssertEqual(overExpected.fraction, 1.0)
     }
 }

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import Foundation
 
-public enum LinkError: Error, CustomStringConvertible {
+public enum LinkError: Error, Equatable, LocalizedError, CustomStringConvertible {
     case bluetooth(String)
     case timeout(String)
     case disconnected
@@ -17,6 +17,8 @@ public enum LinkError: Error, CustomStringConvertible {
         case let .missing(s): return "没找到 \(s)"
         }
     }
+
+    public var errorDescription: String? { description }
 }
 
 public struct Discovered {
@@ -46,7 +48,9 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var established = false
 
     private var poweredOn: CheckedContinuation<Void, Error>?
+    private var poweredOnGeneration = 0
     private var connecting: CheckedContinuation<Void, Error>?
+    private var connectingGeneration = 0
     private var found: [UUID: Discovered] = [:]
     private var waiters: [(id: Int, match: (Packet) -> Bool, cont: CheckedContinuation<Packet, Error>)] = []
     private var nextWaiter = 0
@@ -96,27 +100,49 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     public func takeRestored() -> [CBPeripheral] {
         q.sync { defer { restored = [] }; return restored }
     }
+    #endif
 
-    /// 取消挂着的 connect（iOS 的 connect 可以不超时，「忘掉这台设备」时要能叫停）
+    /// 取消挂着的 waitPoweredOn / connect（iOS 的 connect 可以不超时，「忘掉这台设备」或停止重试时要能叫停）
     public func cancelConnect() {
         q.sync {
+            poweredOnGeneration &+= 1
+            if let p = poweredOn {
+                poweredOn = nil
+                p.resume(throwing: LinkError.disconnected)
+            }
             stopAssistScan()
-            if let p = peripheral { central.cancelPeripheralConnection(p) }
+            if central.state == .poweredOn, let p = peripheral {
+                central.cancelPeripheralConnection(p)
+            }
             finishConnect(.failure(LinkError.disconnected))
         }
     }
-    #endif
 
     // MARK: 准备
 
     public func waitPoweredOn() async throws {
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             q.async {
-                if self.central.state == .poweredOn { c.resume(); return }
+                switch self.central.state {
+                case .poweredOn:
+                    c.resume()
+                    return
+                case .poweredOff, .unauthorized, .unsupported:
+                    c.resume(throwing: LinkError.bluetooth(self.stateName))
+                    return
+                default:
+                    break
+                }
+                if let existing = self.poweredOn {
+                    self.poweredOn = nil
+                    existing.resume(throwing: LinkError.disconnected)
+                }
+                self.poweredOnGeneration &+= 1
+                let gen = self.poweredOnGeneration
                 self.poweredOn = c
                 // 偶发：系统蓝牙服务十几秒才回报状态
                 self.q.asyncAfter(deadline: .now() + 20) {
-                    guard let p = self.poweredOn else { return }
+                    guard self.poweredOnGeneration == gen, let p = self.poweredOn else { return }
                     self.poweredOn = nil
                     p.resume(throwing: LinkError.bluetooth(self.stateName))
                 }
@@ -126,18 +152,28 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     private var stateName: String {
         switch central.state {
-        case .unauthorized: return "没有蓝牙权限（系统设置 → 隐私与安全性 → 蓝牙，给运行这个命令的 App 打开）"
+        case .unauthorized:
+            #if os(iOS)
+            return "没有蓝牙权限（系统设置 → 隐私与安全性 → 蓝牙）"
+            #else
+            return "没有蓝牙权限（系统设置 → 隐私与安全性 → 蓝牙，给运行这个命令的 App 打开）"
+            #endif
         case .poweredOff: return "蓝牙已关闭"
-        case .unsupported: return "不支持"
+        case .unsupported: return "当前设备不支持蓝牙"
         default: return "状态 \(central.state.rawValue)"
         }
     }
 
     public func centralManagerDidUpdateState(_ c: CBCentralManager) {
         guard let p = poweredOn else { return }
-        if c.state == .poweredOn { poweredOn = nil; p.resume() }
-        else if c.state == .unauthorized || c.state == .unsupported || c.state == .poweredOff {
-            poweredOn = nil; p.resume(throwing: LinkError.bluetooth(stateName))
+        if c.state == .poweredOn {
+            poweredOnGeneration &+= 1
+            poweredOn = nil
+            p.resume()
+        } else if c.state == .unauthorized || c.state == .unsupported || c.state == .poweredOff {
+            poweredOnGeneration &+= 1
+            poweredOn = nil
+            p.resume(throwing: LinkError.bluetooth(stateName))
         }
     }
 
@@ -187,19 +223,51 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     ///
     /// `timeout` 为 nil：不超时（iOS：挂着等录音豆进范围，系统在后台也会连上）。`scanServices`：辅助扫描只扫这些服务
     /// （iOS 后台必须指定）；Mac 都不传，行为不变
+    private static func cachedWriteChar(on p: CBPeripheral) -> CBCharacteristic? {
+        for sv in p.services ?? [] {
+            if let ch = sv.characteristics?.first(where: { $0.uuid == UUIDs.write }) {
+                return ch
+            }
+        }
+        return nil
+    }
+
+    private static func cachedNotifyChar(on p: CBPeripheral) -> CBCharacteristic? {
+        for sv in p.services ?? [] {
+            if let ch = sv.characteristics?.first(where: {
+                $0.uuid == UUIDs.notify && ($0.properties.contains(.notify) || $0.properties.contains(.indicate))
+            }) {
+                return ch
+            }
+        }
+        return nil
+    }
+
     public func connect(_ p: CBPeripheral, timeout: Double? = 25, scanAssist: Bool = false, scanServices: [CBUUID]? = nil) async throws {
         // CBUUID 不是 Sendable，但创建后不可变，带进 BLE 队列没问题
         nonisolated(unsafe) let scanServices = scanServices
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             q.async {
+                let isSameConnected = (p.state == .connected && (self.peripheral == nil || self.peripheral?.identifier == p.identifier))
                 self.peripheral = p
-                self.writeChar = nil
+                if isSameConnected {
+                    self.writeChar = Self.cachedWriteChar(on: p) ?? self.writeChar
+                } else {
+                    self.writeChar = nil
+                }
                 self.assembler = FrameAssembler()
                 p.delegate = self
+                self.connectingGeneration &+= 1
+                let gen = self.connectingGeneration
                 self.connecting = c
                 #if os(iOS)
-                // 系统恢复时交还的、已经连着的设备：不用再连，直接重新发现服务、打开通知
+                // 系统恢复时交还的、已经连着的设备：不用再连，保留已发现的写特征；若通知也已打开则直接完成，否则重新发现服务
                 if p.state == .connected {
+                    if self.writeChar != nil, let notify = Self.cachedNotifyChar(on: p), notify.isNotifying {
+                        self.log("设备已经连着且通知已打开（系统恢复），MTU 写入上限 \(p.maximumWriteValueLength(for: .withoutResponse)) 字节")
+                        self.finishConnect(.success(()))
+                        return
+                    }
                     self.log("设备已经连着（系统恢复），重新发现服务…")
                     p.discoverServices(nil)
                 } else {
@@ -208,13 +276,13 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 #else
                 self.central.connect(p)
                 #endif
-                if scanAssist {
+                if scanAssist, p.state != .connected {
                     self.assistScanning = true
                     self.central.scanForPeripherals(withServices: scanServices, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
                 }
                 guard let timeout else { return }
                 self.q.asyncAfter(deadline: .now() + timeout) {
-                    guard let c = self.connecting else { return }
+                    guard self.connectingGeneration == gen, let c = self.connecting else { return }
                     self.connecting = nil
                     self.stopAssistScan()
                     self.central.cancelPeripheralConnection(p)
@@ -228,11 +296,14 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private func stopAssistScan() {
         guard assistScanning else { return }
         assistScanning = false
-        central.stopScan()
+        if central.state == .poweredOn {
+            central.stopScan()
+        }
     }
 
     private func finishConnect(_ r: Result<Void, Error>) {
         guard let c = connecting else { return }
+        connectingGeneration &+= 1
         connecting = nil
         stopAssistScan()
         if case .success = r { established = true }
@@ -272,11 +343,28 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     public func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        for ch in s.characteristics ?? [] {
+        let chars = s.characteristics ?? []
+        // 第一遍先收集写特征（7777），确保订阅通知（8888）回调触发时 writeChar 已经就绪
+        for ch in chars {
             if verbose { log("  \(s.uuid) / \(ch.uuid) props=\(ch.properties.rawValue)") }
-            if ch.uuid == UUIDs.write, writeChar == nil { writeChar = ch }
-            if ch.uuid == UUIDs.notify, ch.properties.contains(.notify) || ch.properties.contains(.indicate) {
-                p.setNotifyValue(true, for: ch)
+            if ch.uuid == UUIDs.write {
+                writeChar = ch
+            }
+        }
+        if writeChar == nil {
+            writeChar = Self.cachedWriteChar(on: p)
+        }
+        // 第二遍再订阅通知特征（8888）
+        for ch in chars where ch.uuid == UUIDs.notify {
+            if ch.properties.contains(.notify) || ch.properties.contains(.indicate) {
+                if ch.isNotifying {
+                    if writeChar != nil {
+                        log("通知已打开，MTU 写入上限 \(p.maximumWriteValueLength(for: .withoutResponse)) 字节")
+                        finishConnect(.success(()))
+                    }
+                } else {
+                    p.setNotifyValue(true, for: ch)
+                }
             }
         }
     }
@@ -284,7 +372,13 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     public func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
         if let error { finishConnect(.failure(error)); return }
         guard ch.uuid == UUIDs.notify, ch.isNotifying else { return }
-        if writeChar == nil { finishConnect(.failure(LinkError.missing("写特征 …7777…"))); return }
+        if writeChar == nil {
+            writeChar = Self.cachedWriteChar(on: p)
+        }
+        if writeChar == nil {
+            finishConnect(.failure(LinkError.missing("写特征 …7777…")))
+            return
+        }
         log("通知已打开，MTU 写入上限 \(p.maximumWriteValueLength(for: .withoutResponse)) 字节")
         finishConnect(.success(()))
     }
@@ -403,7 +497,7 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             let n = writeLimit
-            if n == nil || n! > 20 || Date() >= deadline { return n }
+            if n == nil || n! > 20 || Date() >= deadline || Task.isCancelled { return n }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
     }
@@ -413,7 +507,9 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     public func dropConnection() {
         q.sync {
             established = false
-            if let p = peripheral { central.cancelPeripheralConnection(p) }
+            if central.state == .poweredOn, let p = peripheral {
+                central.cancelPeripheralConnection(p)
+            }
         }
     }
 
@@ -437,7 +533,11 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     public func disconnect() {
-        q.sync { if let p = peripheral { central.cancelPeripheralConnection(p) } }
+        q.sync {
+            if central.state == .poweredOn, let p = peripheral {
+                central.cancelPeripheralConnection(p)
+            }
+        }
     }
 
     private func log(_ s: String) {

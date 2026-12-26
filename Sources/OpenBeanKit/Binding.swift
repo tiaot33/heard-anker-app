@@ -32,15 +32,8 @@ public struct BindingCredentials: Equatable, Sendable {
         guard let d = try? Data(contentsOf: url),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let acc = j["accountId"] as? String, !acc.isEmpty, acc.utf8.count <= 250,
-              let hex = j["bindingKeyHex"] as? String, hex.utf8.count == 64 else { return nil }
-        var key: [UInt8] = []
-        var i = hex.startIndex
-        while i < hex.endIndex {
-            let n = hex.index(i, offsetBy: 2)
-            guard let b = UInt8(hex[i..<n], radix: 16) else { return nil }
-            key.append(b)
-            i = n
-        }
+              let hex = j["bindingKeyHex"] as? String,
+              let key = Binding.parseKeyHex(hex) else { return nil }
         return BindingCredentials(accountId: acc, key: key)
     }
 
@@ -58,7 +51,66 @@ public struct BindingCredentials: Equatable, Sendable {
     }
 }
 
+public enum BindingValidationError: Error, Equatable, LocalizedError, CustomStringConvertible {
+    case invalidAccountId
+    case invalidKeyLength
+    case invalidKeyHex
+
+    public var description: String {
+        switch self {
+        case .invalidAccountId:
+            return "accountId 不能为空且不超过 250 字节"
+        case .invalidKeyLength:
+            return "bindingKeyHex 必须是 64 位十六进制（32 字节）"
+        case .invalidKeyHex:
+            return "bindingKeyHex 包含非法十六进制字符"
+        }
+    }
+
+    public var errorDescription: String? { description }
+}
+
 public enum Binding {
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    /// Parses strictly 64 ASCII hex characters into 32 bytes without touching `String.Index`.
+    public static func parseKeyHex(_ hex: String) -> [UInt8]? {
+        let utf8 = Array(hex.utf8)
+        guard utf8.count == 64, hex.count == 64 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(32)
+        for idx in stride(from: 0, to: 64, by: 2) {
+            guard let hi = hexNibble(utf8[idx]),
+                  let lo = hexNibble(utf8[idx + 1]) else {
+                return nil
+            }
+            bytes.append((hi << 4) | lo)
+        }
+        return bytes
+    }
+
+    /// Validates and parses imported `accountId` + 64-char ASCII `bindingKeyHex`.
+    public static func parseCredentials(accountId: String, bindingKeyHex: String) throws -> BindingCredentials {
+        let acc = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hex = bindingKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !acc.isEmpty, acc.utf8.count <= 250 else {
+            throw BindingValidationError.invalidAccountId
+        }
+        guard hex.count == 64, hex.utf8.count == 64 else {
+            throw BindingValidationError.invalidKeyLength
+        }
+        guard let bytes = parseKeyHex(hex) else {
+            throw BindingValidationError.invalidKeyHex
+        }
+        return BindingCredentials(accountId: acc, key: bytes)
+    }
     /// Result byte of `0B/8B`.
     public enum AuthResult: Equatable, Sendable {
         case ok              // 00

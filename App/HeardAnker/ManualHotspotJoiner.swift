@@ -8,12 +8,6 @@ import NetworkExtension
 import OpenBeanKit
 import UIKit
 
-public struct ManualWifiPrompt: Equatable, Sendable {
-    public let ssid: String
-    public let password: String
-    public let deviceIP: String
-}
-
 /// Adaptive `HotspotJoining` that inspects the signed provisioning profile at runtime:
 /// - Paid Apple Developer signing with `HotspotConfiguration` -> automatic `NEHotspotConfigurationManager` join
 ///   (adapted from OpenBean's iOS `IOSHotspotJoiner`), with automatic fallback to manual join if capability is rejected.
@@ -73,13 +67,19 @@ final class AdaptiveHotspotJoiner: HotspotJoining, @unchecked Sendable {
         await onPrompt(nil)
         if usedAutoJoin {
             NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
-            let deadline = Date().addingTimeInterval(15)
-            while Date() < deadline, let addr = Self.wifiAddress(), Self.sameSubnet(addr, device.ip) {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline, !Task.isCancelled, !shouldCancel() {
+            guard let addr = Self.wifiAddress(), Self.sameSubnet(addr, device.ip) else {
+                break
             }
-            RollingLog.shared.write("Wi-Fi 快传：已移除系统热点配置 \(ssid)")
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        let stillOnHotspot = Self.wifiAddress().map { Self.sameSubnet($0, device.ip) } ?? false
+        if usedAutoJoin {
+            RollingLog.shared.write("Wi-Fi 快传：已移除系统热点配置 \(ssid)\(stillOnHotspot ? "（仍在热点网段，等待系统切网）" : "")")
         } else {
-            RollingLog.shared.write("Wi-Fi 快传：已结束会话（录音豆关闭热点 \(ssid) 后手机会自动切回原网络）")
+            RollingLog.shared.write("Wi-Fi 快传：已结束会话\(stillOnHotspot ? "（手机仍在热点网段，等待系统切回原网络）" : "（已离开录音豆热点 \(ssid)）")")
         }
     }
 
@@ -210,23 +210,11 @@ final class AdaptiveHotspotJoiner: HotspotJoining, @unchecked Sendable {
     }
 
     nonisolated static func wifiAddress() -> String? {
-        var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let start = list else { return nil }
-        defer { freeifaddrs(start) }
-        for ptr in sequence(first: start, next: { $0.pointee.ifa_next }) {
-            guard String(cString: ptr.pointee.ifa_name) == "en0",
-                  let sa = ptr.pointee.ifa_addr,
-                  sa.pointee.sa_family == UInt8(AF_INET) else { continue }
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                return String(cString: host)
-            }
-        }
-        return nil
+        NetworkRecoveryWaiter.currentWifiIPv4Address()
     }
 
     nonisolated static func sameSubnet(_ a: String, _ b: String) -> Bool {
-        Array(a.split(separator: ".").prefix(3)) == Array(b.split(separator: ".").prefix(3))
+        NetworkRecoveryWaiter.sameSubnet(a, b)
     }
 
     private final class ProbeBox: @unchecked Sendable {

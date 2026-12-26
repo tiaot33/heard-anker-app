@@ -4,7 +4,7 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 
-public enum CryptoError: Error, CustomStringConvertible {
+public enum CryptoError: Error, LocalizedError, CustomStringConvertible {
     case badDevicePublicKey
     case sharedMismatch(app: String, device: String)
     case noSession
@@ -20,6 +20,8 @@ public enum CryptoError: Error, CustomStringConvertible {
         case let .aes(s): return "AES 出错 \(s)"
         }
     }
+
+    public var errorDescription: String? { description }
 }
 
 /// 握手：app 发 P-256 公钥 → 设备回公钥 + 它算出的共享密钥 → 双方比对 →

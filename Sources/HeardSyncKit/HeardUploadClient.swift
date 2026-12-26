@@ -108,17 +108,56 @@ public enum HeardUploadError: Error, Equatable, LocalizedError {
 }
 
 private struct ServerIngestResponse: Decodable {
-    let job_id: String
-    let session_id: String
-    let asset_id: String
+    let job_id: String?
+    let session_id: String?
+    let asset_id: String?
     let raw_recording_id: String?
-    let deduplicated: Bool
+    let role: String?
+    let deduplicated: Bool?
+}
+
+/// Thread-safe cancellation flag callable from any actor or background queue without MainActor isolation assertions.
+public final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled: Bool
+
+    public init(_ initial: Bool = false) {
+        self.cancelled = initial
+    }
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    public func reset() {
+        lock.lock()
+        cancelled = false
+        lock.unlock()
+    }
 }
 
 public final class HeardUploadClient: @unchecked Sendable {
-    private let session: URLSession
+    public static let defaultRequestTimeout: TimeInterval = 120
+    public static let defaultResourceTimeout: TimeInterval = 1800
 
-    public init(session: URLSession = .shared) {
+    public static func makeDefaultSession() -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = defaultRequestTimeout
+        config.timeoutIntervalForResource = defaultResourceTimeout
+        return URLSession(configuration: config)
+    }
+
+    let session: URLSession
+
+    public init(session: URLSession = HeardUploadClient.makeDefaultSession()) {
         self.session = session
     }
 
@@ -151,7 +190,8 @@ public final class HeardUploadClient: @unchecked Sendable {
         item: RecordingItem,
         audioURL: URL,
         baseURL: String,
-        token: String
+        token: String,
+        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> HeardUploadAck {
         guard let endpoint = HeardEndpoint.uploadURL(base: baseURL) else {
             throw HeardUploadError.invalidServerURL
@@ -160,59 +200,91 @@ public final class HeardUploadClient: @unchecked Sendable {
         guard !trimmedToken.isEmpty else {
             throw HeardUploadError.missingToken
         }
-        guard FileManager.default.fileExists(atPath: audioURL.path) else {
-            throw HeardUploadError.missingAudioFile
-        }
 
-        let sha: String
-        if let existing = item.sha256, existing.count == 64 {
-            sha = existing.lowercased()
-        } else {
-            sha = try FileDigest.sha256Hex(of: audioURL).hex
-        }
+        // Assemble multipart body & SHA-256 digest on a detached utility thread so 100+ MB files never block @MainActor.
+        let prepared = try await Task.detached(priority: .utility) { () -> (boundary: String, bodyFile: URL, bodySize: Int64) in
+            dispatchPrecondition(condition: .notOnQueue(.main))
+            guard FileManager.default.fileExists(atPath: audioURL.path) else {
+                throw HeardUploadError.missingAudioFile
+            }
 
-        let meta = HeardIngestMeta(item: item, sha256: sha)
-        let metaData = try JSONEncoder().encode(meta)
-        let boundary = "HeardAnker-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            let sha: String
+            if let existing = item.sha256, existing.count == 64 {
+                sha = existing.lowercased()
+            } else {
+                sha = try FileDigest.sha256Hex(of: audioURL).hex
+            }
 
-        let bodyFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("heard-upload-\(item.id)-\(UUID().uuidString).multipart")
+            let meta = HeardIngestMeta(item: item, sha256: sha)
+            let metaData = try JSONEncoder().encode(meta)
+            let boundary = "HeardAnker-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+
+            let bodyFile = FileManager.default.temporaryDirectory
+                .appendingPathComponent("heard-upload-\(item.id)-\(UUID().uuidString).multipart")
+
+            do {
+                try Self.writeMultipartFile(
+                    to: bodyFile,
+                    boundary: boundary,
+                    metaJSON: metaData,
+                    audioURL: audioURL,
+                    filename: "anker_\(item.id).ogg"
+                )
+                let size = ((try? FileManager.default.attributesOfItem(atPath: bodyFile.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                return (boundary, bodyFile, max(size, 1))
+            } catch {
+                try? FileManager.default.removeItem(at: bodyFile)
+                throw error
+            }
+        }.value
+
+        let boundary = prepared.boundary
+        let bodyFile = prepared.bodyFile
+        let bodySize = prepared.bodySize
         defer { try? FileManager.default.removeItem(at: bodyFile) }
-
-        try Self.writeMultipartFile(
-            to: bodyFile,
-            boundary: boundary,
-            metaJSON: metaData,
-            audioURL: audioURL,
-            filename: "anker_\(item.id).ogg"
-        )
 
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
         req.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 300
 
-        let (data, resp) = try await session.upload(for: req, fromFile: bodyFile)
+        let progressDelegate: UploadTaskProgressDelegate?
+        if let onProgress {
+            let delegate = UploadTaskProgressDelegate(expectedBytesFallback: bodySize, onProgress: onProgress)
+            delegate.emitInitial()
+            progressDelegate = delegate
+        } else {
+            progressDelegate = nil
+        }
+
+        let (data, resp) = try await session.upload(for: req, fromFile: bodyFile, delegate: progressDelegate)
         guard let http = resp as? HTTPURLResponse else {
             throw HeardUploadError.invalidResponse("非 HTTP 响应")
         }
 
         switch http.statusCode {
         case 200, 201:
+            progressDelegate?.emitCompletedIfNeeded()
             do {
                 let parsed = try JSONDecoder().decode(ServerIngestResponse.self, from: data)
-                guard !parsed.asset_id.isEmpty else {
-                    throw HeardUploadError.invalidResponse("响应缺少 asset_id")
-                }
-                return HeardUploadAck(
-                    jobId: parsed.job_id,
-                    sessionId: parsed.session_id,
-                    assetId: parsed.asset_id,
-                    rawRecordingId: parsed.raw_recording_id,
-                    deduplicated: parsed.deduplicated,
+                let jobId = (parsed.job_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let sessionId = (parsed.session_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let assetId = (parsed.asset_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawTrimmed = parsed.raw_recording_id?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawRecordingId = (rawTrimmed?.isEmpty == false) ? rawTrimmed : nil
+
+                let ack = HeardUploadAck(
+                    jobId: jobId,
+                    sessionId: sessionId,
+                    assetId: assetId,
+                    rawRecordingId: rawRecordingId,
+                    deduplicated: parsed.deduplicated ?? false,
                     uploadedAt: Date()
                 )
+                guard ack.isVerified else {
+                    throw HeardUploadError.invalidResponse("响应缺少 asset_id / raw_recording_id")
+                }
+                return ack
             } catch let err as HeardUploadError {
                 throw err
             } catch {
@@ -270,5 +342,60 @@ public final class HeardUploadClient: @unchecked Sendable {
         }
 
         try writeStr("\r\n--\(boundary)--\r\n")
+    }
+}
+
+final class UploadTaskProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let expectedBytesFallback: Int64
+    private let onProgress: @Sendable (Int64, Int64) -> Void
+    private var lastReportedSent: Int64 = -1
+    private var lastExpected: Int64
+
+    init(expectedBytesFallback: Int64, onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
+        self.expectedBytesFallback = max(1, expectedBytesFallback)
+        self.lastExpected = max(1, expectedBytesFallback)
+        self.onProgress = onProgress
+    }
+
+    func emitInitial() {
+        lock.lock()
+        lastReportedSent = 0
+        let total = lastExpected
+        lock.unlock()
+        onProgress(0, total)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        let expected = totalBytesExpectedToSend > 0 ? totalBytesExpectedToSend : expectedBytesFallback
+        let clampedSent = max(0, totalBytesSent)
+        let clampedTotal = max(clampedSent, max(1, expected))
+
+        lock.lock()
+        lastReportedSent = clampedSent
+        lastExpected = clampedTotal
+        lock.unlock()
+
+        onProgress(clampedSent, clampedTotal)
+    }
+
+    func emitCompletedIfNeeded() {
+        lock.lock()
+        let total = lastExpected
+        let needsFinal = lastReportedSent < total
+        if needsFinal {
+            lastReportedSent = total
+        }
+        lock.unlock()
+
+        if needsFinal {
+            onProgress(total, total)
+        }
     }
 }

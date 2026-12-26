@@ -85,10 +85,49 @@ public enum HeardEndpoint {
     }
 }
 
+public enum TokenSaveOutcome: Equatable, Sendable {
+    case saved
+    case cleared
+
+    public var uiFeedbackMessage: String {
+        switch self {
+        case .saved: return "Token 已安全保存到 Keychain"
+        case .cleared: return "已清除 Keychain 中的 Token"
+        }
+    }
+
+    public var logMessage: String {
+        switch self {
+        case .saved: return "已更新 heard Bearer Token（存入 Keychain）"
+        case .cleared: return "已清除 heard Bearer Token"
+        }
+    }
+}
+
 public protocol TokenStoring: Sendable {
     func loadToken() -> String?
     func saveToken(_ token: String) throws
     func deleteToken() throws
+}
+
+extension TokenStoring {
+    public var hasSavedToken: Bool {
+        guard let token = loadToken()?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !token.isEmpty
+    }
+
+    @discardableResult
+    public func applyTokenInput(_ token: String) throws -> TokenSaveOutcome {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try deleteToken()
+            return .cleared
+        }
+        try saveToken(trimmed)
+        return .saved
+    }
 }
 
 public final class KeychainTokenStore: TokenStoring, @unchecked Sendable {

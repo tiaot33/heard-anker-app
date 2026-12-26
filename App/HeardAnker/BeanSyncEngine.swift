@@ -6,6 +6,36 @@ import Observation
 import OpenBeanKit
 import UIKit
 
+private enum SyncEngineError: Error, LocalizedError {
+    case message(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .message(msg): return msg
+        }
+    }
+}
+
+private final class WeakEngineBox: @unchecked Sendable {
+    weak var value: BeanSyncEngine?
+    init(_ value: BeanSyncEngine) { self.value = value }
+}
+
+private final class UploadProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastEmit: TimeInterval = 0
+
+    func shouldEmit(sent: Int64, total: Int64) -> Bool {
+        if sent <= 0 || sent >= total { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        guard now - lastEmit >= 0.08 else { return false }
+        lastEmit = now
+        return true
+    }
+}
+
 @MainActor @Observable
 final class BeanSyncEngine {
     enum ConnectionState: Equatable {
@@ -24,6 +54,37 @@ final class BeanSyncEngine {
             case let .failed(msg): return "连接失败：\(msg)"
             }
         }
+
+        var shortStatusLabel: String {
+            switch self {
+            case .idle: return "未连接"
+            case .searching: return "正在寻找录音豆…"
+            case .connecting: return "正在连接与握手…"
+            case .ready: return "已连接"
+            case .failed: return "连接失败"
+            }
+        }
+
+        var isConnectingInFlight: Bool {
+            switch self {
+            case .searching, .connecting: return true
+            case .idle, .ready, .failed: return false
+            }
+        }
+    }
+
+    enum WifiTransferProgress: Equatable {
+        case stage(String)
+        case downloading(
+            fileId: UInt32,
+            index: Int,
+            total: Int,
+            receivedBytes: Int,
+            expectedBytes: Int,
+            fraction: Double,
+            kbps: Double,
+            remainingSeconds: Double?
+        )
     }
 
     enum SyncBanner: Equatable {
@@ -39,8 +100,16 @@ final class BeanSyncEngine {
             remainingSeconds: Double?
         )
         case switchingToWifi(String)
-        case syncingWifi(String)
-        case uploading(fileId: UInt32, done: Int, total: Int)
+        case syncingWifi(WifiTransferProgress)
+        case verifying(fileId: UInt32)
+        case uploading(
+            fileId: UInt32,
+            done: Int,
+            total: Int,
+            fileSizeBytes: Int64?,
+            fraction: Double,
+            hostDisplay: String
+        )
         case error(String)
     }
 
@@ -52,13 +121,18 @@ final class BeanSyncEngine {
     private(set) var authResult: Binding.AuthResult?
     private(set) var recordings: [RecordingItem] = []
     private(set) var syncBanner: SyncBanner = .idle
-    private(set) var manualWifiPrompt: ManualWifiPrompt?
+    private var wifiPromptState = ManualWifiPromptState()
+    var manualWifiPrompt: ManualWifiPrompt? { wifiPromptState.prompt }
     private(set) var largeTransferPrompt: LargeTransferAdvice?
     private(set) var isBusy: Bool = false
     private(set) var isSyncingBLE: Bool = false
+    private(set) var isSyncingWifi: Bool = false
     private(set) var isSwitchingToWifi: Bool = false
+    private(set) var isUploading: Bool = false
     private(set) var isBindingInProgress: Bool = false
     private(set) var logLines: [String] = []
+    private(set) var hasSavedToken: Bool = false
+    private(set) var spoolProgressById: [UInt32: Double] = [:]
     private(set) var hasBindingCredentials: Bool = false
     private(set) var bindingAccountPreview: String?
     let hotspotMode: HotspotCapability.Mode = HotspotCapability.detectMode()
@@ -85,8 +159,9 @@ final class BeanSyncEngine {
     @ObservationIgnored private var holdReconnect = false
     @ObservationIgnored private var cancelBLERequested = false
     @ObservationIgnored private var switchingBLERequested = false
-    @ObservationIgnored private var cancelWifiRequested = false
     @ObservationIgnored private var learnedBLEBytesPerSecond: Double?
+    @ObservationIgnored private var learnedWifiBytesPerSecond: Double?
+    @ObservationIgnored private var wifiCompletedThisRun = 0
     @ObservationIgnored private var dismissedLargePromptId: String?
     @ObservationIgnored private var pendingLargePromptReason: String?
     @ObservationIgnored private var started = false
@@ -106,6 +181,8 @@ final class BeanSyncEngine {
             fatalError("Failed to initialize RecordingStore: \(error)")
         }
         self.recordings = store.items
+        refreshSavedTokenStatus()
+        refreshSpoolProgress()
         refreshBindingCredentialsStatus()
         refreshLogs()
     }
@@ -115,6 +192,44 @@ final class BeanSyncEngine {
     var pendingDownloadCount: Int { store.pendingDownloads().count }
 
     var pendingUploadCount: Int { store.pendingUploads().count }
+
+    var uploadedCount: Int { recordings.filter { $0.uploadState.isUploaded }.count }
+
+    var totalRecordingsBytes: Int64 {
+        recordings.reduce(Int64(0)) { $0 + $1.displaySizeBytes }
+    }
+
+    var pendingDownloadTotalBytes: Int64 {
+        store.pendingDownloads().reduce(Int64(0)) { $0 + $1.displaySizeBytes }
+    }
+
+    var pendingUploadTotalBytes: Int64 {
+        store.pendingUploads().reduce(Int64(0)) { $0 + $1.displaySizeBytes }
+    }
+
+    var canCancelWifiTransfer: Bool {
+        isSyncingWifi && !wifiPromptState.cancelFlag.isCancelled
+    }
+
+    func liveDownloadFraction(for item: RecordingItem) -> (fraction: Double, isWifi: Bool)? {
+        guard !item.downloaded else { return nil }
+        let disk = spoolProgressById[item.id] ?? 0
+        switch syncBanner {
+        case let .syncingWifi(.downloading(fileId, _, _, _, _, fraction, _, _)) where fileId == item.id:
+            return (max(fraction, disk), true)
+        case let .syncingBLE(fileId, _, _, _, _, fraction, _, _) where fileId == item.id:
+            return (max(fraction, disk), false)
+        default:
+            return nil
+        }
+    }
+
+    func liveUploadFraction(for item: RecordingItem) -> Double? {
+        if case let .uploading(fileId, _, _, _, fraction, _) = syncBanner, fileId == item.id {
+            return fraction
+        }
+        return nil
+    }
 
     var wifiBlockReason: WifiTransferGuard.BlockReason? {
         WifiTransferGuard.check(
@@ -146,8 +261,26 @@ final class BeanSyncEngine {
     }
 
     func connectUserInitiated() {
+        guard !isReady else { return }
         UserDefaults.standard.set(true, forKey: Self.connectAtLaunchKey)
+        if connectTask != nil {
+            connectTask?.cancel()
+            connectTask = nil
+            link.cancelConnect()
+        }
         beginConnecting()
+    }
+
+    func stopConnecting() {
+        UserDefaults.standard.set(false, forKey: Self.connectAtLaunchKey)
+        connectTask?.cancel()
+        connectTask = nil
+        link.cancelConnect()
+        link.dropConnection()
+        if !isReady {
+            connectionState = .idle
+        }
+        log("已停止连接录音豆")
     }
 
     func forgetDevice() {
@@ -157,11 +290,12 @@ final class BeanSyncEngine {
         autoSyncTask = nil
         cancelBLERequested = true
         switchingBLERequested = false
+        wifiPromptState.cancelTransfer()
         largeTransferPrompt = nil
         connectTask?.cancel()
         connectTask = nil
         link.cancelConnect()
-        link.disconnect()
+        link.dropConnection()
         session = nil
         deviceInfo = nil
         authResult = nil
@@ -169,13 +303,38 @@ final class BeanSyncEngine {
         log("已忘记已配对的录音豆")
     }
 
+    func clearSyncError() {
+        if case .error = syncBanner {
+            syncBanner = .idle
+        }
+    }
+
+    func refreshSavedTokenStatus() {
+        hasSavedToken = tokenStore.hasSavedToken
+    }
+
+    func refreshSpoolProgress() {
+        var next: [UInt32: Double] = [:]
+        for item in store.items where !item.downloaded {
+            if let frac = store.cachedSpoolFraction(for: item) {
+                next[item.id] = frac
+            }
+        }
+        if spoolProgressById != next {
+            spoolProgressById = next
+        }
+    }
+
     func loadToken() -> String {
         tokenStore.loadToken() ?? ""
     }
 
-    func saveToken(_ token: String) throws {
-        try tokenStore.saveToken(token)
-        log("已更新 heard Bearer Token（存入 Keychain）")
+    @discardableResult
+    func saveToken(_ token: String) throws -> TokenSaveOutcome {
+        let outcome = try tokenStore.applyTokenInput(token)
+        hasSavedToken = tokenStore.hasSavedToken
+        log(outcome.logMessage)
+        return outcome
     }
 
     func testServerConnection() async -> Result<String, Error> {
@@ -193,6 +352,7 @@ final class BeanSyncEngine {
 
     private func beginConnecting() {
         guard connectTask == nil else { return }
+        connectionState = .searching
         link.sync {
             link.onDisconnect = { [weak self] in
                 Task { @MainActor in self?.handleDisconnect() }
@@ -215,6 +375,7 @@ final class BeanSyncEngine {
         guard !holdReconnect else { return }
         connectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
             await self?.connectLoop()
         }
     }
@@ -223,16 +384,21 @@ final class BeanSyncEngine {
         var delay: UInt64 = 2
         attempt = 0
         while !Task.isCancelled {
+            connectionState = .searching
             do {
                 try await link.waitPoweredOn()
+                try Task.checkCancellation()
                 try await connectOnce()
+                connectTask = nil
                 log("已连接录音豆（\(deviceName)）")
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 connectionState = .failed(error.localizedDescription)
-                log("连接失败（\(delay) 秒后重试）：\(error)")
+                log("连接失败（\(delay) 秒后重试）：\(error.localizedDescription)")
                 attempt += 1
                 try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard !Task.isCancelled else { return }
                 delay = min(delay * 2, 30)
             }
         }
@@ -269,13 +435,15 @@ final class BeanSyncEngine {
             default: (12, background)
             }
             let found = await link.scan(seconds: seconds, services: servicesOnly ? [UUIDs.service] : nil)
-            guard let first = found.first else { throw LinkError.missing("未发现安克录音豆") }
+            try Task.checkCancellation()
+            guard let first = found.first else { throw LinkError.missing("安克录音豆") }
             connectionState = .connecting
             try await link.connect(first.peripheral)
             connectedId = first.peripheral.identifier
             if !first.name.isEmpty { deviceName = first.name }
         }
 
+        try Task.checkCancellation()
         if let id = connectedId {
             try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
             try? id.uuidString.write(to: lastDeviceFile, atomically: true, encoding: .utf8)
@@ -285,6 +453,9 @@ final class BeanSyncEngine {
         s.observeEvents { [weak self] event in
             Task { @MainActor in self?.handleDeviceEvent(event) }
         }
+
+        // 等待 BLE ATT MTU > 20 字节协商完成，防止后台恢复刚连上时 75 字节 2E/01 ECDH 握手被按 20 字节拆包导致共享密钥错乱
+        _ = await link.waitForWriteLimit(timeout: 3)
 
         if let info = try? await s.deviceInfo() {
             deviceInfo = info
@@ -298,6 +469,7 @@ final class BeanSyncEngine {
         }
         try? await s.syncTime()
 
+        try Task.checkCancellation()
         session = s
         connectionState = .ready
         await refreshDeviceList()
@@ -346,6 +518,7 @@ final class BeanSyncEngine {
             let files = try await s.listFiles()
             store.mergeDeviceFiles(files, deviceSerial: deviceInfo?.serial, deviceName: deviceName)
             recordings = store.items
+            refreshSpoolProgress()
             log("已刷新设备列表：设备上共 \(files.count) 条，待拉取 \(pendingDownloadCount) 条")
         } catch {
             log("读取文件列表失败：\(error)")
@@ -362,7 +535,7 @@ final class BeanSyncEngine {
     }
 
     func requestBLESync(reason: String = "手动点击", isAutomatic: Bool = false) async {
-        guard isReady, !isBusy, !isSwitchingToWifi else { return }
+        guard isReady, !isBusy, !isSwitchingToWifi, largeTransferPrompt == nil else { return }
         if deviceInfo?.recording == true {
             log("同步跳过（\(reason)）：录音豆正在录音中")
             return
@@ -378,6 +551,7 @@ final class BeanSyncEngine {
                         log("大文件提醒已被用户暂缓（\(advice.fileCount) 条，约 \(advice.formattedSizeMB)），等待手动触发")
                         return
                     }
+                    autoSyncTask?.cancel()
                     pendingLargePromptReason = reason
                     largeTransferPrompt = advice
                     log("检测到较大待拉取录音（\(advice.fileCount) 条，约 \(advice.formattedSizeMB)，蓝牙预计\(advice.formattedBluetoothETA) / Wi-Fi 预计\(advice.formattedWifiETA)），弹出快传确认提醒")
@@ -403,9 +577,8 @@ final class BeanSyncEngine {
     }
 
     func dismissLargeTransferPrompt() {
-        if let id = largeTransferPrompt?.id {
-            dismissedLargePromptId = id
-        }
+        guard let id = largeTransferPrompt?.id else { return }
+        dismissedLargePromptId = id
         largeTransferPrompt = nil
         autoSyncTask?.cancel()
         log("用户暂不拉取当前大文件")
@@ -441,6 +614,7 @@ final class BeanSyncEngine {
             isSyncingBLE = false
             isBusy = false
             bleSyncTask = nil
+            refreshSpoolProgress()
             endBackgroundHold()
         }
 
@@ -461,6 +635,7 @@ final class BeanSyncEngine {
             let files = try await s.listFiles()
             store.mergeDeviceFiles(files, deviceSerial: deviceInfo?.serial, deviceName: deviceName)
             recordings = store.items
+            refreshSpoolProgress()
         } catch {
             log("同步前刷新列表失败：\(error)")
             syncBanner = .error("刷新列表失败：\(error.localizedDescription)")
@@ -477,26 +652,35 @@ final class BeanSyncEngine {
             log("同步完成（\(reason)）：没有待拉取的新录音")
             dismissedLargePromptId = nil
             syncBanner = .idle
-            if settings.autoUploadAfterPull && pendingUploadCount > 0 {
-                await uploadAllPendingInternal()
+            if settings.autoUploadAfterPull && !store.pendingUploads(includeFailed: false).isEmpty {
+                await uploadAllPendingInternal(includeFailed: false)
             }
             return
         }
 
         log("开始 BLE 同步（\(reason)）：共 \(pending.count) 条")
+        var completedNewDownloads = 0
         for (idx, item) in pending.enumerated() {
             guard !Task.isCancelled, !cancelBLERequested, let activeSession = session else { break }
             let subsequentBytes = pending.dropFirst(idx + 1).reduce(0.0) {
                 $0 + SyncEstimate.audioBytes(durationMs: Double($1.durationMs))
             }
-            let cancelled = await downloadOneOverBLE(
+            let outcome = await downloadOneOverBLE(
                 session: activeSession,
                 item: item,
                 index: idx,
                 total: pending.count,
                 subsequentBytes: subsequentBytes
             )
-            if cancelled || cancelBLERequested { break }
+            if outcome.completed {
+                completedNewDownloads += 1
+            }
+            if outcome.stopBatch || cancelBLERequested {
+                if !cancelBLERequested, idx + 1 < pending.count {
+                    log("录音豆当前正忙或连接中断，暂停本轮其余 \(pending.count - idx - 1) 条文件的连续请求")
+                }
+                break
+            }
         }
 
         if pendingDownloadCount == 0 {
@@ -508,9 +692,12 @@ final class BeanSyncEngine {
             return
         }
 
-        syncBanner = .idle
-        if settings.autoUploadAfterPull && pendingUploadCount > 0 {
-            await uploadAllPendingInternal()
+        if case .error = syncBanner {} else {
+            syncBanner = .idle
+        }
+        let includeFailed = completedNewDownloads > 0
+        if settings.autoUploadAfterPull && !store.pendingUploads(includeFailed: includeFailed).isEmpty {
+            await uploadAllPendingInternal(includeFailed: includeFailed)
         }
     }
 
@@ -520,8 +707,9 @@ final class BeanSyncEngine {
         index: Int,
         total: Int,
         subsequentBytes: Double
-    ) async -> Bool {
+    ) async -> (stopBatch: Bool, completed: Bool) {
         let spoolURL = store.spoolURL(for: item.id)
+        defer { refreshSpoolProgress() }
         do {
             let spool = try FrameSpool(url: spoolURL, keepExisting: true)
             defer { spool.close() }
@@ -568,65 +756,129 @@ final class BeanSyncEngine {
             }
 
             log("BLE 文件 \(item.id)：\(result.summary)")
-            try finalizeSpoolIfComplete(item: item, spool: spool, result: result)
-            return result.stop == .cancelled
+            let disposition = try await finalizeSpoolIfComplete(item: item, spool: spool, result: result)
+            switch disposition {
+            case .completed:
+                return (result.stop == .cancelled, true)
+            case let .preservedPartial(stopBatch, notice):
+                if let notice, !switchingBLERequested {
+                    syncBanner = .error(notice)
+                }
+                return (stopBatch || result.stop == .cancelled, false)
+            }
         } catch {
             log("BLE 下载 \(item.id) 出错：\(error)")
             if !switchingBLERequested {
                 syncBanner = .error("下载 \(item.id) 失败：\(error.localizedDescription)")
             }
-            return cancelBLERequested
+            return (cancelBLERequested, false)
         }
     }
 
-    private func finalizeSpoolIfComplete(item: RecordingItem, spool: FrameSpool, result: DownloadResult) throws {
-        if case let .rejected(reason) = result.check.verdict {
-            spool.close()
-            try? FileManager.default.removeItem(at: store.spoolURL(for: item.id))
-            try? FileManager.default.removeItem(at: store.spoolURL(for: item.id).appendingPathExtension("marks"))
-            throw LinkError.missing("下载校验被拒绝：\(reason)")
+    @discardableResult
+    private func finalizeSpoolIfComplete(
+        item: RecordingItem,
+        spool: FrameSpool,
+        result: DownloadResult
+    ) async throws -> SpoolFinalizeDisposition {
+        let fileId = item.id
+        let disposition = try await store.finalizeSpoolDownload(
+            item: item,
+            spool: spool,
+            result: result,
+            deviceSerial: deviceInfo?.serial,
+            deviceName: deviceName,
+            onBeginVerifying: { [weak self] in
+                guard let self, !self.switchingBLERequested else { return }
+                self.syncBanner = .verifying(fileId: fileId)
+            }
+        )
+        switch disposition {
+        case let .completed(decodedSeconds, frames, filled, marksCount, sha256Prefix):
+            recordings = store.items
+            refreshSpoolProgress()
+            log(String(format: "落盘校验通过 %u：%.1fs，%d 帧（补帧 %d），打点 %d 个，SHA256=%@…",
+                       item.id, decodedSeconds, frames, filled, marksCount, sha256Prefix))
+        case let .preservedPartial(_, notice):
+            refreshSpoolProgress()
+            if let notice {
+                log("文件 \(item.id) 暂缓续传：\(notice)")
+            } else {
+                log("文件 \(item.id) 尚未收齐（\(result.received.count)/\(result.check.expectedFrames) 片），保留断点缓存待续传")
+            }
         }
-        guard result.check.verdict.isUsable, let firstSeq = result.received.first else {
-            log("文件 \(item.id) 尚未收齐（\(result.received.count)/\(result.check.expectedFrames) 片），保留断点缓存待续传")
+        return disposition
+    }
+
+    private func handleWifiFileDone(fileId: UInt32, result: DownloadResult, spool: FrameSpool) async {
+        guard let item = store.item(for: fileId) else {
+            await Task.detached(priority: .utility) { spool.close() }.value
             return
         }
-
-        let dest = store.audioURL(for: item.id)
-        let frameCount = max(result.check.expectedFrames, Int(result.received.last! - firstSeq) + 1)
-        let written = try spool.writeOgg(to: dest, first: firstSeq, count: frameCount)
-        spool.close()
-
-        // Phase 1 integrity verification: full Opus decode duration check
-        guard let decodedSeconds = LocalAudio.decodedSeconds(dest), decodedSeconds > 0 else {
-            try? FileManager.default.removeItem(at: dest)
-            throw LinkError.missing("本地 Ogg Opus 全量解码校验失败")
+        do {
+            let disposition = try await finalizeSpoolIfComplete(item: item, spool: spool, result: result)
+            if case .completed = disposition {
+                wifiCompletedThisRun += 1
+            }
+        } catch {
+            log("Wi-Fi 落盘校验失败 \(fileId)：\(error)")
         }
+    }
 
-        let digest = try FileDigest.sha256Hex(of: dest)
-        let markSeconds = spool.marks.map { SliceFlags.seconds(seq: $0, firstSeq: firstSeq) }
+    private func applyWifiStep(_ step: WifiSyncStep, ssid: String) {
+        switch step {
+        case .openingHotspot:
+            syncBanner = .syncingWifi(.stage("正在开启录音豆 Wi-Fi 热点…"))
+        case .joining:
+            let msg = hotspotMode == .automaticJoin
+                ? "正在自动加入热点 \(ssid)…"
+                : "请在系统设置中连接热点 \(ssid)…"
+            syncBanner = .syncingWifi(.stage(msg))
+        case .connecting:
+            syncBanner = .syncingWifi(.stage("正在连接录音豆 WSS…"))
+        case let .downloading(idx, count, pct):
+            if case let .syncingWifi(.downloading(fileId, curIdx, _, _, _, _, _, _)) = syncBanner,
+               curIdx == idx, fileId > 0 {
+                return
+            }
+            syncBanner = .syncingWifi(.stage("Wi-Fi 拉取 \(idx + 1)/\(count)… \(pct)%"))
+        case .leaving:
+            syncBanner = .syncingWifi(.stage("正在收尾并关闭热点…"))
+        case .waitingForBluetooth:
+            syncBanner = .syncingWifi(.stage("等待蓝牙自动恢复…"))
+        }
+    }
 
-        try store.recordCompletedDownload(
-            file: item.recordingFile,
-            verifiedDuration: decodedSeconds,
-            sha256: digest.hex,
-            fileSize: digest.size,
-            marks: markSeconds,
-            deviceSerial: deviceInfo?.serial,
-            deviceName: deviceName
-        )
-        try? FileManager.default.removeItem(at: store.spoolURL(for: item.id))
-        try? FileManager.default.removeItem(at: store.spoolURL(for: item.id).appendingPathExtension("marks"))
-        recordings = store.items
-
-        log(String(format: "落盘校验通过 %u：%.1fs，%d 帧（补帧 %d），打点 %d 个，SHA256=%@…",
-                   item.id, decodedSeconds, written.frames, written.filled, markSeconds.count, String(digest.hex.prefix(12))))
+    private func applyWifiTelemetry(_ t: WifiDownloadTelemetry, files: [RecordingFile]) {
+        if t.elapsed >= 1.0, t.bytesThisAttempt >= 256_000 {
+            learnedWifiBytesPerSecond = SyncEstimate.blend(old: learnedWifiBytesPerSecond, measured: t.bytesPerSecond)
+        }
+        let subsequentBytes = files.dropFirst(t.index + 1).reduce(0.0) { $0 + Double($1.audioBytes) }
+        let effectiveBps = t.bytesPerSecond > 50_000
+            ? t.bytesPerSecond
+            : (learnedWifiBytesPerSecond ?? 950_000)
+        let currentRem = max(0.0, Double(t.expectedBytes - t.receivedBytes))
+        let remSec = SyncEstimate.seconds(bytes: currentRem + subsequentBytes, bytesPerSecond: effectiveBps)
+        syncBanner = .syncingWifi(.downloading(
+            fileId: t.fileId,
+            index: t.index,
+            total: t.total,
+            receivedBytes: t.receivedBytes,
+            expectedBytes: t.expectedBytes,
+            fraction: t.fraction,
+            kbps: t.kbps,
+            remainingSeconds: remSec > 0 ? remSec : nil
+        ))
     }
 
     // MARK: - Manual Wi-Fi Fast Transfer (Free Apple ID + OpenBean 4 iOS Defenses)
 
     func cancelWifiTransfer() {
-        cancelWifiRequested = true
-        manualWifiPrompt = nil
+        wifiPromptState.cancelTransfer()
+    }
+
+    func dismissManualWifiPromptIfPresented() {
+        wifiPromptState.dismissIfPresented()
     }
 
     func startOrSwitchToWifiSync() async {
@@ -677,14 +929,19 @@ final class BeanSyncEngine {
         guard !pending.isEmpty else { return }
 
         isBusy = true
-        cancelWifiRequested = false
+        isSyncingWifi = true
+        wifiCompletedThisRun = 0
+        wifiPromptState.beginTransfer()
+        let cancelFlag = wifiPromptState.cancelFlag
         let idleBefore = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
             UIApplication.shared.isIdleTimerDisabled = idleBefore
-            manualWifiPrompt = nil
+            wifiPromptState.setPrompt(nil)
             holdReconnect = false
+            isSyncingWifi = false
             isBusy = false
+            refreshSpoolProgress()
             if session == nil && connectTask == nil {
                 beginConnecting()
             }
@@ -720,10 +977,10 @@ final class BeanSyncEngine {
         let joiner = AdaptiveHotspotJoiner(
             mode: hotspotMode,
             onPrompt: { [weak self] prompt in
-                self?.manualWifiPrompt = prompt
+                self?.wifiPromptState.setPrompt(prompt)
             },
-            shouldCancel: { [weak self] in
-                MainActor.assumeIsolated { self?.cancelWifiRequested ?? true }
+            shouldCancel: {
+                cancelFlag.isCancelled
             }
         )
 
@@ -754,39 +1011,24 @@ final class BeanSyncEngine {
             spool: { [store] fileId in
                 try FrameSpool(url: store.spoolURL(for: fileId), keepExisting: true)
             },
-            shouldCancel: { [weak self] in
-                await MainActor.run { self?.cancelWifiRequested ?? true }
+            shouldCancel: {
+                cancelFlag.isCancelled
             },
             step: { [weak self] step in
-                await MainActor.run {
-                    switch step {
-                    case .openingHotspot: self?.syncBanner = .syncingWifi("正在开启录音豆 Wi-Fi 热点…")
-                    case .joining:
-                        let msg = self?.hotspotMode == .automaticJoin
-                            ? "正在自动加入热点 \(ssid)…"
-                            : "请在系统设置中连接热点 \(ssid)…"
-                        self?.syncBanner = .syncingWifi(msg)
-                    case .connecting: self?.syncBanner = .syncingWifi("正在连接录音豆 WSS…")
-                    case let .downloading(idx, count, pct):
-                        self?.syncBanner = .syncingWifi("Wi-Fi 拉取 \(idx + 1)/\(count)… \(pct)%")
-                    case .leaving: self?.syncBanner = .syncingWifi("正在收尾并关闭热点…")
-                    case .waitingForBluetooth: self?.syncBanner = .syncingWifi("等待蓝牙自动恢复…")
-                    }
-                }
+                self?.applyWifiStep(step, ssid: ssid)
+            },
+            onProgress: { [weak self] telemetry in
+                self?.applyWifiTelemetry(telemetry, files: files)
             },
             fileDone: { [weak self] fileId, result, sp in
-                defer { sp.close() }
-                guard let self else { return }
-                await MainActor.run {
-                    guard let item = self.store.item(for: fileId) else { return }
-                    do {
-                        try self.finalizeSpoolIfComplete(item: item, spool: sp, result: result)
-                    } catch {
-                        self.log("Wi-Fi 落盘校验失败 \(fileId)：\(error)")
-                    }
+                guard let self else {
+                    await Task.detached(priority: .utility) { sp.close() }.value
+                    return
                 }
+                await self.handleWifiFileDone(fileId: fileId, result: result, spool: sp)
             }
         )
+        isSyncingWifi = false
 
         if let err = report.failure {
             log("Wi-Fi 快传未完成（\(report.stage)）：\(err) — 已收分片保留，蓝牙可无缝续传")
@@ -799,8 +1041,38 @@ final class BeanSyncEngine {
             syncBanner = .idle
         }
 
-        if settings.autoUploadAfterPull && pendingUploadCount > 0 {
-            await uploadAllPendingInternal()
+        let includeFailed = wifiCompletedThisRun > 0
+        if !cancelFlag.isCancelled,
+           settings.autoUploadAfterPull,
+           !store.pendingUploads(includeFailed: includeFailed).isEmpty {
+            let token = loadToken()
+            guard HeardEndpoint.uploadURL(base: settings.serverBaseURL) != nil, !token.isEmpty else {
+                log("待上传 \(store.pendingUploads(includeFailed: includeFailed).count) 条，但尚未配置 heard 服务器地址或 Bearer Token")
+                syncBanner = .error("请先在「设置」中配置 heard 地址与 Token")
+                return
+            }
+
+            if report.joined || report.endpoint != nil {
+                syncBanner = .syncingWifi(.stage("等待网络恢复以自动上传 heard…"))
+                log("Wi-Fi 快传收尾：正在等待手机离开热点网段并恢复可用网络…")
+                let hotspotIP = report.endpoint?.ip ?? "192.168.43.1"
+                let networkReady = await NetworkRecoveryWaiter.waitForLiveNetwork(
+                    hotspotDeviceIP: hotspotIP,
+                    timeout: 20,
+                    dnsSettleDelay: 1.0,
+                    isCancelled: { cancelFlag.isCancelled || Task.isCancelled }
+                )
+                guard networkReady else {
+                    if !cancelFlag.isCancelled {
+                        log("等待网络恢复超时，暂缓自动上传（保留待上传状态，避免离线 DNS 报错）")
+                        syncBanner = .error("热点已关闭，待网络恢复后可点击上传")
+                    }
+                    return
+                }
+                log("网络已恢复，开始自动上传至 heard")
+            }
+
+            await uploadAllPendingInternal(includeFailed: includeFailed)
         }
     }
 
@@ -814,23 +1086,27 @@ final class BeanSyncEngine {
             isBusy = false
             endBackgroundHold()
         }
-        await uploadAllPendingInternal()
+        await uploadAllPendingInternal(includeFailed: true)
     }
 
     func uploadSingle(id: UInt32) async {
         guard !isBusy, let item = store.item(for: id) else { return }
         beginBackgroundHold()
         isBusy = true
+        isUploading = true
         defer {
+            isUploading = false
             isBusy = false
             endBackgroundHold()
         }
         await uploadOne(item: item, done: 0, total: 1)
-        syncBanner = .idle
+        if case .error = syncBanner {} else {
+            syncBanner = .idle
+        }
     }
 
-    private func uploadAllPendingInternal() async {
-        let queue = store.pendingUploads()
+    private func uploadAllPendingInternal(includeFailed: Bool = true) async {
+        let queue = store.pendingUploads(includeFailed: includeFailed)
         guard !queue.isEmpty else { return }
         let token = loadToken()
         guard HeardEndpoint.uploadURL(base: settings.serverBaseURL) != nil, !token.isEmpty else {
@@ -839,29 +1115,91 @@ final class BeanSyncEngine {
             return
         }
 
+        isUploading = true
+        defer { isUploading = false }
         for (idx, item) in queue.enumerated() {
             await uploadOne(item: item, done: idx, total: queue.count)
         }
-        syncBanner = .idle
+        if case .error = syncBanner {} else {
+            syncBanner = .idle
+        }
+    }
+
+    private func applyUploadProgress(
+        fileId: UInt32,
+        done: Int,
+        total: Int,
+        fileSizeBytes: Int64?,
+        fraction: Double,
+        hostDisplay: String
+    ) {
+        guard case let .uploading(activeId, _, _, _, _, _) = syncBanner, activeId == fileId else {
+            return
+        }
+        syncBanner = .uploading(
+            fileId: fileId,
+            done: done,
+            total: total,
+            fileSizeBytes: fileSizeBytes,
+            fraction: fraction,
+            hostDisplay: hostDisplay
+        )
     }
 
     private func uploadOne(item: RecordingItem, done: Int, total: Int) async {
         let token = loadToken()
         let audioURL = store.audioURL(for: item.id)
-        store.markUploading(fileId: item.id)
+        let fileId = item.id
+        let doneIndex = done + 1
+        let displayBytes = item.displaySizeBytes
+        let hostDisplay = HeardEndpoint.uploadURL(base: settings.serverBaseURL)?.host ?? settings.serverBaseURL
+
+        store.markUploading(fileId: fileId)
         recordings = store.items
-        syncBanner = .uploading(fileId: item.id, done: done + 1, total: total)
+        syncBanner = .uploading(
+            fileId: fileId,
+            done: doneIndex,
+            total: total,
+            fileSizeBytes: displayBytes,
+            fraction: 0,
+            hostDisplay: hostDisplay
+        )
+
+        let throttle = UploadProgressThrottle()
+        let weakEngine = WeakEngineBox(self)
 
         do {
             let ack = try await uploader.upload(
                 item: item,
                 audioURL: audioURL,
                 baseURL: settings.serverBaseURL,
-                token: token
+                token: token,
+                onProgress: { sent, expected in
+                    guard throttle.shouldEmit(sent: sent, total: expected) else { return }
+                    let frac = expected > 0 ? min(1.0, max(0.0, Double(sent) / Double(expected))) : 0
+                    Task { @MainActor in
+                        weakEngine.value?.applyUploadProgress(
+                            fileId: fileId,
+                            done: doneIndex,
+                            total: total,
+                            fileSizeBytes: displayBytes,
+                            fraction: frac,
+                            hostDisplay: hostDisplay
+                        )
+                    }
+                }
             )
             store.markUploaded(fileId: item.id, ack: ack)
             recordings = store.items
-            log("上传 heard 成功 \(item.id)：asset=\(ack.assetId)\(ack.deduplicated ? " (幂等去重)" : "")")
+            let ackLabel: String
+            if !ack.assetId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ackLabel = "asset=\(ack.assetId)"
+            } else if let rawId = ack.rawRecordingId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawId.isEmpty {
+                ackLabel = "raw=\(rawId)"
+            } else {
+                ackLabel = "id=\(ack.verifiedIdentifier ?? ack.jobId)"
+            }
+            log("上传 heard 成功 \(item.id)：\(ackLabel)\(ack.deduplicated ? " (幂等去重)" : "")")
 
             if settings.autoDeleteAfterUpload, isReady {
                 await deleteFromRecorderInternal(id: item.id)
@@ -891,7 +1229,10 @@ final class BeanSyncEngine {
         let audioPath = store.audioURL(for: id)
         do {
             let after = try await s.deleteFile(id: id) { latestFile in
-                let decodedSeconds = LocalAudio.decodedSeconds(audioPath)
+                let decodedSeconds = await Task.detached(priority: .utility) {
+                    dispatchPrecondition(condition: .notOnQueue(.main))
+                    return LocalAudio.decodedSeconds(audioPath)
+                }.value
                 var freshItem = item
                 freshItem.durationMs = latestFile.durationMs
                 freshItem.onRecorder = true
@@ -934,33 +1275,16 @@ final class BeanSyncEngine {
     }
 
     func importBindingCredentials(accountId: String, bindingKeyHex: String) throws {
-        let acc = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hex = bindingKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !acc.isEmpty, acc.utf8.count <= 250 else {
-            throw LinkError.missing("accountId 不能为空且不超过 250 字节")
-        }
-        guard hex.utf8.count == 64 else {
-            throw LinkError.missing("bindingKeyHex 必须是 64 位十六进制（32 字节）")
-        }
-        var bytes: [UInt8] = []
-        var idx = hex.startIndex
-        while idx < hex.endIndex {
-            let next = hex.index(idx, offsetBy: 2)
-            guard let b = UInt8(hex[idx..<next], radix: 16) else {
-                throw LinkError.missing("bindingKeyHex 包含非法十六进制字符")
-            }
-            bytes.append(b)
-            idx = next
-        }
+        let creds = try Binding.parseCredentials(accountId: accountId, bindingKeyHex: bindingKeyHex)
         try? FileManager.default.removeItem(at: BindingCredentials.defaultURL)
-        try BindingCredentials(accountId: acc, key: bytes).save()
+        try creds.save()
         refreshBindingCredentialsStatus()
         log("已导入海外 03.56+ 绑定凭证（\(bindingAccountPreview ?? "")），重连后生效")
     }
 
     func bindConnectedOverseasDevice() async throws {
         guard let s = session else {
-            throw LinkError.missing("请先连接未绑定的海外版录音豆")
+            throw SyncEngineError.message("请先连接未绑定的海外版录音豆")
         }
         isBindingInProgress = true
         defer { isBindingInProgress = false }

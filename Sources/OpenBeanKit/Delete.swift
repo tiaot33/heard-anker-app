@@ -11,7 +11,7 @@ import Foundation
 
 /// 能不能删：只有已经完整下载到本机的录音才能删。纯函数，方便测试。
 public enum DeletePolicy {
-    public enum Refusal: Error, Equatable, CustomStringConvertible {
+    public enum Refusal: Error, Equatable, LocalizedError, CustomStringConvertible {
         /// 正在同步或语音输入，连接被占用
         case busy
         /// 录音豆正在录音（或读不到录音状态）
@@ -37,6 +37,8 @@ public enum DeletePolicy {
                 return String(format: "本机音频 %.1f 秒，设备上 %.1f 秒，对不上，不能删", l, e)
             }
         }
+
+        public var errorDescription: String? { description }
     }
 
     /// 允许的时长误差：1 秒或 1%，取大的。完整下载的文件帧数和设备列出的时长应当几乎一致。
@@ -101,7 +103,7 @@ public enum DictationDeletePolicy {
         }
     }
 
-    public enum Refusal: Error, Equatable, CustomStringConvertible {
+    public enum Refusal: Error, Equatable, LocalizedError, CustomStringConvertible {
         case busy
         case recording
         /// 不是 App 发的开始命令
@@ -125,6 +127,8 @@ public enum DictationDeletePolicy {
             case let .tooLong(d, s): return String(format: "设备上 %.1f 秒，本次只有 %.1f 秒，对不上", d, s)
             }
         }
+
+        public var errorDescription: String? { description }
     }
 
     /// 以前留在录音豆上的语音输入文件（没法证明是新建的）：只有资料库标了语音输入、设备上还在、
@@ -148,7 +152,7 @@ public enum DictationDeletePolicy {
     }
 }
 
-public enum DeleteError: Error, CustomStringConvertible {
+public enum DeleteError: Error, LocalizedError, CustomStringConvertible {
     case refused(DeletePolicy.Refusal)
     /// 设备回包 status 不是成功
     case rejected(status: UInt8)
@@ -165,6 +169,8 @@ public enum DeleteError: Error, CustomStringConvertible {
         case let .othersMissing(ids): return "删除后另外 \(ids.count) 条录音也不见了：\(ids.map(String.init).joined(separator: ", "))"
         }
     }
+
+    public var errorDescription: String? { description }
 
     /// 回读列表核对：要删的那条不见了，删之前的其它录音都还在（期间新录的可以多出来）。
     public static func verify(deleted id: UInt32, before: [RecordingFile], after: [RecordingFile]) throws {
